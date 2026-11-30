@@ -316,9 +316,9 @@ const readOptionalBody = (
     try: async () => {
       const inline = optionToUndefined(body)
       const file = optionToUndefined(bodyFile)
-      if (inline !== undefined && file !== undefined) throw new Error("Use either --body or --body-file, not both.")
-      if (inline !== undefined) return inline
-      if (file !== undefined) return await Bun.file(file).text()
+      if (inline && file) throw new Error("Use either --body or --body-file, not both.")
+      if (inline) return inline
+      if (file) return await Bun.file(file).text()
       return undefined
     },
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -1805,6 +1805,34 @@ const issueDryRunOption = Options.boolean("dry-run").pipe(
   Options.withDescription("Preview the request without contacting GitHub"),
 )
 
+const githubLogin = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u
+
+const validateIssueAssignees = (assignees: readonly string[]) => Effect.try({
+  try: () => {
+    const seen = new Set<string>()
+    for (const login of assignees) {
+      // The length check is in the pattern; reject a trailing newline explicitly
+      // because JavaScript's $ can also match before a final line terminator.
+      if (githubLogin.exec(login)?.[0] !== login) throw new Error("Each --assignee must be a valid GitHub login.")
+      const key = login.toLowerCase()
+      if (seen.has(key)) throw new Error("Do not repeat an --assignee login (case-insensitive).")
+      seen.add(key)
+    }
+  },
+  catch: toError,
+})
+
+const readIssueBody = (body: Option.Option<string>, bodyFile: Option.Option<string>) => Effect.tryPromise({
+  try: async () => {
+    if (Option.isSome(body)) {
+      if (Option.isSome(bodyFile)) throw new Error("Use either --body or --body-file, not both.")
+      return body.value
+    }
+    return Option.isSome(bodyFile) ? await Bun.file(bodyFile.value).text() : undefined
+  },
+  catch: toError,
+})
+
 const parseIssueRepo = (repo: string, number?: number) => Effect.try({
   try: () => {
     if (number !== undefined && (!Number.isSafeInteger(number) || number <= 0 || number > 2_147_483_647)) {
@@ -1864,7 +1892,8 @@ export const createIssueCmd = Command.make(
     return Effect.gen(function* () {
       const repoRef = yield* parseIssueRepo(repo)
       if (!title.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
-      const bodyText = yield* readOptionalBody(body, bodyFile)
+      yield* validateIssueAssignees(assignees)
+      const bodyText = yield* readIssueBody(body, bodyFile)
       const request = {
         owner: repoRef.owner,
         repo: repoRef.repo,
@@ -1897,7 +1926,8 @@ export const editIssueCmd = Command.make(
       const repoRef = yield* parseIssueRepo(repo, number)
       const titleText = optionToUndefined(title)
       if (titleText !== undefined && !titleText.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
-      const bodyText = yield* readOptionalBody(body, bodyFile)
+      yield* validateIssueAssignees(assignees)
+      const bodyText = yield* readIssueBody(body, bodyFile)
       const issueState = optionToUndefined(state)
       const changed = {
         ...(titleText !== undefined ? { title: titleText } : {}),

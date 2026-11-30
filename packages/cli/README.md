@@ -193,7 +193,7 @@ bun run src/cli.ts x me --account joelhooks
 
 `create-issue`, `edit-issue`, and `pin-issue` preview the request with `--dry-run` without contacting GitHub. Drop the flag to write through the configured GitHub App route. The installation needs **Issues: write** on the repository.
 
-Use `--body` or `--body-file`, not both. Repeat `--assignee` for multiple logins. On edit, the supplied logins replace the assignee list; omitting the flag leaves the list alone. Repeat `--label` on create for multiple label names.
+Use `--body` or `--body-file`, not both. Repeat `--assignee` for multiple GitHub logins. Invalid or duplicate logins (case-insensitive) are rejected before authentication. On edit, the supplied logins replace the assignee list; omitting the flag leaves the list alone. Repeat `--label` on create for multiple label names.
 
 Create and edit return the issue number, URL, and fields from a separate read-back. Pin and unpin resolve the issue's GraphQL node ID and report `isPinned`. If the issue already has the requested pin state, the command does not write. If read-back fails after any write, check the issue before retrying.
 

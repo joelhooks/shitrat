@@ -9,6 +9,7 @@ import { buildCellGitInvocation } from "../src/git-push.js"
 import { deriveCallerDocument, verifyCallerDocument, verifyProtectedFile } from "../src/github-cell.js"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } })
+const invalidPrivateKey = "SYNTHETIC-MALFORMED-APP-KEY"
 const signing = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" })
 const identity = JSON.stringify({ did: "did:web:fixture.example.invalid", signing })
 const fixture = path.join(import.meta.dir, "fixtures/cell-client.ts")
@@ -45,7 +46,7 @@ const scenario = async (input: {
   cli?: boolean
   pushCli?: boolean
   cliArgs?: string[]
-  issueMode?: "ok" | "pinned" | "pr" | "readback-fails" | "pin-mismatch" | "denied"
+  issueMode?: "ok" | "pinned" | "pr" | "readback-fails" | "pin-mismatch" | "denied" | "auth-error"
   runnerFailure?: { status: number; headers?: Record<string, string>; message: string }
   forwardFailure?: boolean
   failureEnvelope?: boolean
@@ -149,6 +150,9 @@ const scenario = async (input: {
       }
       const apiPath = url.pathname.replace("/v1/u/api.github.com", "")
       if (input.issueMode) {
+        if (apiPath === "/repos/example/project/issues/4/comments" && request.method === "POST") {
+          return Response.json({ html_url: `${issueUrl}#issuecomment-1`, user: { login: "fixture-bot" } }, { status: 201 })
+        }
         if (apiPath === "/repos/example/project/issues" || apiPath === "/repos/example/project/issues/4") {
           if (input.issueMode === "denied") {
             const auth = url.pathname === apiPath ? request.headers.get("authorization") : null
@@ -228,7 +232,7 @@ const scenario = async (input: {
         ...(input.via ? { SHITRAT_GITHUB_VIA: input.via } : {}),
         ...(input.issueMode ? { CELL_TEST_ISSUE_ORIGIN: server.url.origin } : {}),
         ...(input.fallback ? { SHITRAT_GITHUB_CELL_FALLBACK: input.fallback } : {}),
-        ...(!input.noAppEnv ? { SHITRAT_GITHUB_APP_ID: "123", SHITRAT_GITHUB_PRIVATE_KEY: privateKey, SHITRAT_GITHUB_CLIENT_ID: "fixture-client", SHITRAT_GITHUB_INSTALLATIONS_JSON: '{"example":123}' } : {}),
+        ...(!input.noAppEnv ? { SHITRAT_GITHUB_APP_ID: "123", SHITRAT_GITHUB_PRIVATE_KEY: input.issueMode === "auth-error" ? invalidPrivateKey : privateKey, SHITRAT_GITHUB_CLIENT_ID: "fixture-client", SHITRAT_GITHUB_INSTALLATIONS_JSON: '{"example":123}' } : {}),
         CELL_TEST_DIRECT: path.join(home, "direct"), CELL_TEST_ARGV: path.join(home, "argv"),
         CELL_TEST_GIT_ARGS: JSON.stringify(args), CELL_TEST_GIT_CWD: path.join(home, "local"),
         ...(input.git && (input.config === "missing" || input.refusal) ? { CELL_TEST_DIRECT_GIT_REMOTE: path.join(home, "example/project.git") } : {}),
@@ -349,6 +353,40 @@ describe("GitHub issue commands", () => {
     expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, error: { code: "CREATE_ISSUE_FAILED", message: expect.stringContaining("[REDACTED]") } })
   })
 
+  test("a signing error during auth setup cannot echo key material or an installation token", async () => {
+    const run = await scenario({ via: "direct", cli: true, cliArgs: [...commands[0].args], issueMode: "auth-error" })
+    expect(run.exit).toBe(1)
+    expect(JSON.parse(run.stdout)).toMatchObject({ ok: false })
+    expect(run.stdout + run.stderr).not.toContain(invalidPrivateKey)
+    expect(run.stdout + run.stderr).not.toContain("FAKE-INSTALLATION-TOKEN")
+    expect(run.direct).toBe("")
+    expect(run.seen).toEqual([])
+  })
+
+  for (const { args } of commands) for (const dryRun of [false, true]) {
+    test(`${args[0]} refuses invalid and duplicate assignees without auth (dry-run=${dryRun})`, async () => {
+      const edit = args[0] === "edit-issue"
+      const prefix = edit ? ["edit-issue", repo, "4"] : ["create-issue", repo, "--title", "New title"]
+      const cases = [
+        { assignees: ["bad--login"], message: "valid GitHub login" },
+        { assignees: ["Ada", "ada"], message: "Do not repeat" },
+      ]
+      const runs = await Promise.all(cases.map(async ({ assignees, message }) => ({
+        message,
+        run: await scenario({ via: "cell", cli: true, cliArgs: [...prefix, ...assignees.flatMap((login) => ["--assignee", login]), ...(dryRun ? ["--dry-run"] : [])] }),
+      })))
+      for (const { run, message } of runs) {
+        expect(run.exit).toBe(1)
+        expect(run.seen).toEqual([])
+        expect(run.direct).toBe("")
+        expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, result: null, error: {
+          code: edit ? "EDIT_ISSUE_FAILED" : "CREATE_ISSUE_FAILED",
+          message: expect.stringContaining(message),
+        } })
+      }
+    })
+  }
+
   const failures = [
     { args: ["create-issue", repo, "--title", "New title", "--body", "", "--body-file", "missing", "--dry-run"], code: "CREATE_ISSUE_FAILED", message: /not both/, requests: 0 },
     { args: ["edit-issue", repo, "4", "--dry-run"], code: "EDIT_ISSUE_FAILED", message: /at least one/, requests: 0 },
@@ -365,6 +403,42 @@ describe("GitHub issue commands", () => {
     expect(run.direct).toBe("")
     expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, error: { code, message: expect.stringMatching(message) }, result: null, fix: expect.stringContaining("Issues: write"), next_actions: [] })
   })
+})
+
+test("edit-pr and comment retain their legacy empty and conflicting body behavior", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "shitrat-legacy-body-"))
+  const emptyFile = path.join(dir, "empty.md")
+  await writeFile(emptyFile, "")
+  try {
+    const inputs = [["--body", ""], ["--body", "text", "--body-file", emptyFile], ["--body-file", emptyFile], ["--body", "", "--body-file", emptyFile]]
+    const [prs, comments] = await Promise.all(["edit-pr", "comment"].map((command) => Promise.all(inputs.map((args) => scenario({
+      via: "cell", cli: true, issueMode: "ok", cliArgs: [command, "example/project", "4", ...args, ...(command === "edit-pr" ? ["--dry-run"] : [])],
+    })))))
+    const [prEmpty, prConflict, prFile, prEmptyWithFile] = prs!
+    const [commentEmpty, commentConflict, commentFile, commentEmptyWithFile] = comments!
+    expect(prEmpty!.exit).toBe(1)
+    expect(JSON.parse(prEmpty!.stdout)).toMatchObject({ ok: false, error: { code: "CLI_USAGE_ERROR", message: expect.stringContaining("at least one") } })
+    expect(commentEmpty!.exit).toBe(1)
+    expect(JSON.parse(commentEmpty!.stdout)).toMatchObject({ ok: false, error: { code: "COMMENT_FAILED", message: expect.stringContaining("Missing body") } })
+    for (const run of [prConflict!, commentConflict!]) {
+      expect(run.exit).toBe(1)
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, error: { message: expect.stringContaining("not both") } })
+      expect(run.seen).toEqual([])
+    }
+    for (const run of [prFile!, prEmptyWithFile!]) {
+      expect(run.exit).toBe(0)
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { changed: { body: "" } } })
+    }
+    for (const run of [commentFile!, commentEmptyWithFile!]) {
+      expect(run.exit).toBe(0)
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { url: "https://github.com/example/project/issues/4#issuecomment-1" } })
+      const post = run.seen.find(({ path }) => path.endsWith("/issues/4/comments"))
+      expect(post).toMatchObject({ method: "POST" })
+      expect(JSON.parse(post!.body.toString())).toEqual({ body: "" })
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 describe("GitHub cell route", () => {
