@@ -36,6 +36,7 @@ import { gitEnvironment } from "../child-environment.js"
 import { UntrustedSecretsExecutableError } from "../executable-trust.js"
 import { CiReadError, isFailingRun, readChecks, readJobLog, readPullRequestStatus, rerunWorkflowRun } from "../ci-reads.js"
 import { labelIssue, setCommitStatus } from "../labels-statuses.js"
+import { createIssue, editIssue, issuePinRequest, setIssuePinned } from "../github-issues.js"
 import { createAnnotatedTag, createGitHubRelease, GitHubReleaseError } from "../github-releases.js"
 import { convertPullRequestToDraft, enqueuePullRequest, isMergeQueueRequired, readyPullRequest } from "../merge-queue.js"
 import { errorMessage, failure, json, success, type NextAction } from "../response.js"
@@ -315,9 +316,9 @@ const readOptionalBody = (
     try: async () => {
       const inline = optionToUndefined(body)
       const file = optionToUndefined(bodyFile)
-      if (inline && file) throw new Error("Use either --body or --body-file, not both.")
-      if (inline) return inline
-      if (file) return await Bun.file(file).text()
+      if (inline !== undefined && file !== undefined) throw new Error("Use either --body or --body-file, not both.")
+      if (inline !== undefined) return inline
+      if (file !== undefined) return await Bun.file(file).text()
       return undefined
     },
     catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -1794,6 +1795,148 @@ export const editPrCmd = Command.make(
         "Verify Pull requests: write permission, that the pull request exists, and that at least one supported field is provided."),
     )),
 ).pipe(Command.withDescription("Edit a pull request's title, body, base, or state as ShitRat"))
+
+const issueTitleOption = Options.text("title").pipe(Options.withDescription("Issue title"))
+const issueAssigneeOption = Options.text("assignee").pipe(
+  Options.repeated,
+  Options.withDescription("GitHub login; repeat for each assignee"),
+)
+const issueDryRunOption = Options.boolean("dry-run").pipe(
+  Options.withDescription("Preview the request without contacting GitHub"),
+)
+
+const parseIssueRepo = (repo: string, number?: number) => Effect.try({
+  try: () => {
+    if (number !== undefined && (!Number.isSafeInteger(number) || number <= 0 || number > 2_147_483_647)) {
+      throw new Error("Issue number must be a positive 32-bit integer.")
+    }
+    return parseRepo(repo)
+  },
+  catch: toError,
+})
+
+const runIssueWrite = (
+  command: string,
+  repo: ReturnType<typeof parseRepo>,
+  write: (octokit: GitHubOctokit) => Promise<{ number: number; url: string; github_write?: boolean }>,
+) => Effect.gen(function* () {
+  const { octokit, token } = yield* createRepoOctokit(repo)
+  const result = yield* Effect.tryPromise({
+    try: () => write(octokit),
+    catch: (error) => {
+      const message = errorMessage(error)
+      return token.token && message.includes(token.token)
+        ? new Error(message.replaceAll(token.token, "[REDACTED]"))
+        : toError(error)
+    },
+  })
+  yield* printSuccess(command, {
+    repo: repo.fullName,
+    dry_run: false,
+    github_write: true,
+    ...result,
+    actor: "shitratgit[bot]",
+    installation_id: token.installationId,
+  }, [{
+    command: "comment <repo> <number> --body-file <path>",
+    description: "Post a comment on the issue as ShitRat",
+    params: { repo: { value: repo.fullName }, number: { value: result.number }, path: { required: true } },
+  }])
+})
+
+const printIssueFailure = (command: string, error: unknown, code: string) =>
+  printFailure(command, error, code,
+    "Check the arguments, repository access, and Issues: write permission. If a write may have landed, check the issue before retrying.")
+
+export const createIssueCmd = Command.make(
+  "create-issue",
+  {
+    repo: repoArg,
+    title: issueTitleOption,
+    body: bodyOption,
+    bodyFile: bodyFileOption,
+    assignees: issueAssigneeOption,
+    labels: Options.text("label").pipe(Options.repeated, Options.withDescription("Label name; repeat for each label")),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, title, body, bodyFile, assignees, labels, dryRun }) => {
+    const command = `create-issue ${repo}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo)
+      if (!title.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
+      const bodyText = yield* readOptionalBody(body, bodyFile)
+      const request = {
+        owner: repoRef.owner,
+        repo: repoRef.repo,
+        title,
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+        ...(assignees.length ? { assignees } : {}),
+        ...(labels.length ? { labels } : {}),
+      }
+      if (dryRun) return yield* printSuccess(command, { repo: repoRef.fullName, dry_run: true, request, github_write: false })
+      yield* runIssueWrite(command, repoRef, (octokit) => createIssue(octokit.rest.issues, request))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "CREATE_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Create a GitHub issue as ShitRat"))
+
+export const editIssueCmd = Command.make(
+  "edit-issue",
+  {
+    repo: repoArg,
+    number: issueNumberArg,
+    title: issueTitleOption.pipe(Options.optional),
+    body: bodyOption,
+    bodyFile: bodyFileOption,
+    assignees: issueAssigneeOption,
+    state: Options.choice("state", ["open", "closed"] as const).pipe(Options.optional),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, number, title, body, bodyFile, assignees, state, dryRun }) => {
+    const command = `edit-issue ${repo} ${number}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo, number)
+      const titleText = optionToUndefined(title)
+      if (titleText !== undefined && !titleText.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
+      const bodyText = yield* readOptionalBody(body, bodyFile)
+      const issueState = optionToUndefined(state)
+      const changed = {
+        ...(titleText !== undefined ? { title: titleText } : {}),
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+        ...(assignees.length ? { assignees } : {}),
+        ...(issueState !== undefined ? { state: issueState } : {}),
+      }
+      if (!Object.keys(changed).length) return yield* Effect.fail(new Error("Provide at least one of --title, --body/--body-file, --assignee, or --state."))
+      const request = { owner: repoRef.owner, repo: repoRef.repo, issue_number: number, ...changed }
+      if (dryRun) return yield* printSuccess(command, { repo: repoRef.fullName, number, dry_run: true, request, github_write: false })
+      yield* runIssueWrite(command, repoRef, (octokit) => editIssue(octokit.rest.issues, request))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "EDIT_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Edit a GitHub issue's title, body, assignees, or state as ShitRat"))
+
+export const pinIssueCmd = Command.make(
+  "pin-issue",
+  {
+    repo: repoArg,
+    number: issueNumberArg,
+    unpin: Options.boolean("unpin").pipe(Options.withDescription("Unpin the issue instead")),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, number, unpin, dryRun }) => {
+    const command = `pin-issue ${repo} ${number}${unpin ? " --unpin" : ""}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo, number)
+      const ref = { owner: repoRef.owner, repo: repoRef.repo, issue_number: number }
+      if (dryRun) return yield* printSuccess(command, {
+        repo: repoRef.fullName,
+        number,
+        dry_run: true,
+        request: issuePinRequest(ref, unpin),
+        github_write: false,
+      })
+      yield* runIssueWrite(command, repoRef, (octokit) => setIssuePinned(octokit.graphql, ref, unpin))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "PIN_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Pin or unpin a GitHub issue as ShitRat"))
 
 export const commitFileCmd = Command.make(
   "commit-file",

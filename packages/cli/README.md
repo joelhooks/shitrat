@@ -62,6 +62,12 @@ bun run src/cli.ts status skillrecordings/migrate-egghead
 # Post issue/PR conversation comment as shitratgit[bot]
 bun run src/cli.ts comment skillrecordings/migrate-egghead 26 --body-file comment.md
 
+# Preview creating, editing or pinning an issue as shitratgit[bot].
+bun run src/cli.ts create-issue example/project --title "Fix search" --body-file issue.md --assignee ada --label bug --dry-run
+bun run src/cli.ts edit-issue example/project 26 --state closed --dry-run
+bun run src/cli.ts pin-issue example/project 26 --dry-run
+bun run src/cli.ts pin-issue example/project 26 --unpin --dry-run
+
 # Create PR review as shitratgit[bot]
 bun run src/cli.ts review skillrecordings/egghead-next 1608 --event REQUEST_CHANGES --body-file review.md
 
@@ -182,6 +188,14 @@ bun run src/cli.ts x article draft --title "The past blocked the future" --html-
 bun run src/cli.ts x auth --account joelhooks
 bun run src/cli.ts x me --account joelhooks
 ```
+
+### GitHub issues
+
+`create-issue`, `edit-issue`, and `pin-issue` preview the request with `--dry-run` without contacting GitHub. Drop the flag to write through the configured GitHub App route. The installation needs **Issues: write** on the repository.
+
+Use `--body` or `--body-file`, not both. Repeat `--assignee` for multiple logins. On edit, the supplied logins replace the assignee list; omitting the flag leaves the list alone. Repeat `--label` on create for multiple label names.
+
+Create and edit return the issue number, URL, and fields from a separate read-back. Pin and unpin resolve the issue's GraphQL node ID and report `isPinned`. If the issue already has the requested pin state, the command does not write. If read-back fails after any write, check the issue before retrying.
 
 ### X OAuth2 authorization
 

@@ -45,6 +45,7 @@ const scenario = async (input: {
   cli?: boolean
   pushCli?: boolean
   cliArgs?: string[]
+  issueMode?: "ok" | "pinned" | "pr" | "readback-fails" | "pin-mismatch" | "denied"
   runnerFailure?: { status: number; headers?: Record<string, string>; message: string }
   forwardFailure?: boolean
   failureEnvelope?: boolean
@@ -106,6 +107,10 @@ const scenario = async (input: {
     verificationMethod: [{ id: `${did}#atproto`, controller: did, type: "JsonWebKey2020", publicKeyJwk: { kty: signing.kty, crv: signing.crv, x: input.documentMismatch === "key" ? "unrelated-public-key" : signing.x, y: signing.y } }],
   }))
   const seen: Seen[] = []
+  const issueUrl = "https://github.com/example/project/issues/4"
+  const issue = { number: 4, html_url: issueUrl, title: "Read-back title", body: "Read-back body", state: "open", assignees: [{ login: "ada" }], labels: [{ name: "bug" }] }
+  let issueWritten = false
+  let isPinned = input.issueMode === "pinned"
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -143,6 +148,29 @@ const scenario = async (input: {
         return new Response(bytes.subarray(boundary + 4), { status, headers })
       }
       const apiPath = url.pathname.replace("/v1/u/api.github.com", "")
+      if (input.issueMode) {
+        if (apiPath === "/repos/example/project/issues" || apiPath === "/repos/example/project/issues/4") {
+          if (input.issueMode === "denied") {
+            const auth = url.pathname === apiPath ? request.headers.get("authorization") : null
+            return Response.json({ message: `Resource not accessible by integration${auth ? ` (${auth})` : ""}` }, { status: 403 })
+          }
+          if (request.method !== "GET") {
+            issueWritten = true
+            // A distinct write response proves the CLI reports the read-back.
+            return Response.json({ number: 4, html_url: issueUrl, title: "Write response", state: "open" }, { status: request.method === "POST" ? 201 : 200 })
+          }
+          if (issueWritten && input.issueMode === "readback-fails") return Response.json({ message: "Not found" }, { status: 404 })
+          if (input.issueMode === "pr") return Response.json({ ...issue, pull_request: {} })
+          return Response.json(issueWritten ? { ...issue, state: seen.some(({ method }) => method === "PATCH") ? "closed" : "open" } : { ...issue, title: "Before edit" })
+        }
+        if (apiPath === "/graphql") {
+          const { query } = JSON.parse(seen.at(-1)!.body.toString())
+          if (query.startsWith("query")) return Response.json({ data: { repository: { issue: { id: "I_fixture4", url: issueUrl, isPinned } } } })
+          const operation = query.includes("unpinIssue") ? "unpinIssue" : "pinIssue"
+          if (input.issueMode !== "pin-mismatch") isPinned = operation === "pinIssue"
+          return Response.json({ data: { [operation]: { issue: { id: "I_fixture4" } } } })
+        }
+      }
       const page = Number(url.searchParams.get("page") ?? "1")
       const headers: Record<string, string> = page === 1 ? { link: `<https://api.github.com${apiPath}?per_page=100&page=2>; rel="next"` } : {}
       if (apiPath.endsWith("/check-runs")) return Response.json({ total_count: 2, check_runs: [{ id: page, name: `check-${page}`, status: "completed", conclusion: "success" }] }, { headers })
@@ -198,6 +226,7 @@ const scenario = async (input: {
         ...(input.describeHang ? { CELL_TEST_DESCRIBE_HANG: "1" } : {}),
         ...(input.failureEnvelope ? { CELL_TEST_CLI_ENVELOPE_DEFECT: "1" } : {}),
         ...(input.via ? { SHITRAT_GITHUB_VIA: input.via } : {}),
+        ...(input.issueMode ? { CELL_TEST_ISSUE_ORIGIN: server.url.origin } : {}),
         ...(input.fallback ? { SHITRAT_GITHUB_CELL_FALLBACK: input.fallback } : {}),
         ...(!input.noAppEnv ? { SHITRAT_GITHUB_APP_ID: "123", SHITRAT_GITHUB_PRIVATE_KEY: privateKey, SHITRAT_GITHUB_CLIENT_ID: "fixture-client", SHITRAT_GITHUB_INSTALLATIONS_JSON: '{"example":123}' } : {}),
         CELL_TEST_DIRECT: path.join(home, "direct"), CELL_TEST_ARGV: path.join(home, "argv"),
@@ -247,6 +276,96 @@ const scenario = async (input: {
   }
 }
 type Result = { groupKills: string[]; allGitChildren: GitChild[]; leaseEnv: string[][]; leases: string; stdout: string; stderr: string; exit: number; argv: string; nonces: NonceRecord[]; probes: number; forwardRequests: ForwardRequest[]; gitChildren: GitChild[]; gitTrace: string; direct: string; seen: Seen[] }
+
+describe("GitHub issue commands", () => {
+  const repo = "example/project"
+  const url = `https://github.com/${repo}/issues/4`
+  const issuePath = `/repos/${repo}/issues`
+  const commands = [
+    { args: ["create-issue", repo, "--title", "New title", "--body", "Markdown", "--assignee", "ada", "--assignee", "sam", "--label", "bug", "--label", "triage"], requests: [["POST", issuePath], ["GET", `${issuePath}/4`]], body: { title: "New title", body: "Markdown", assignees: ["ada", "sam"], labels: ["bug", "triage"] }, result: { title: "Read-back title", state: "open", labels: ["bug"], assignees: ["ada"] } },
+    { args: ["edit-issue", repo, "4", "--state", "closed", "--body", "", "--assignee", "ada", "--assignee", "sam"], requests: [["GET", `${issuePath}/4`], ["PATCH", `${issuePath}/4`], ["GET", `${issuePath}/4`]], body: { state: "closed", body: "", assignees: ["ada", "sam"] }, result: { title: "Read-back title", state: "closed", body: "Read-back body" } },
+  ] as const
+  for (const via of ["direct", "cell"]) {
+    for (const { args, requests, body, result } of commands) test(`${args[0]} sends only supplied fields and reads back over ${via}`, async () => {
+      const run = await scenario({ via, cli: true, cliArgs: [...args], issueMode: "ok" })
+      const prefix = via === "cell" ? "/v1/u/api.github.com" : ""
+      const seen = run.seen.filter(({ path }) => path !== "/v1/describe")
+      expect(run.exit).toBe(0)
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { repo, number: 4, url, github_write: true, actor: "shitratgit[bot]", ...result }, next_actions: [{ command: "shitrat comment <repo> <number> --body-file <path>" }] })
+      expect(seen.map(({ method, path }) => [method, path])).toEqual(requests.map(([method, path]) => [method, prefix + path]))
+      expect(JSON.parse(seen.find(({ method }) => method !== "GET")!.body.toString())).toEqual(body)
+      if (via === "cell") {
+        expect(run.direct).toBe("")
+        expect(seen.every(({ authorization }) => authorization === "Bearer {{secret:shitrat-github/example}}")).toBe(true)
+      } else {
+        expect(run.direct).toContain("/app/installations/123/access_tokens")
+        expect(seen.every(({ authorization }) => authorization === "token FAKE-INSTALLATION-TOKEN")).toBe(true)
+      }
+    })
+
+    for (const unpin of [false, true]) test(`${unpin ? "unpin" : "pin"} resolves the issue node and verifies isPinned over ${via}`, async () => {
+      const run = await scenario({ via, cli: true, cliArgs: ["pin-issue", repo, "4", ...(unpin ? ["--unpin"] : [])], issueMode: unpin ? "pinned" : "ok" })
+      const path = via === "cell" ? "/v1/u/api.github.com/graphql" : "/graphql"
+      const seen = run.seen.filter(({ path }) => path !== "/v1/describe")
+      expect(run.exit).toBe(0)
+      expect(seen.map((request) => [request.method, request.path])).toEqual(Array(3).fill(["POST", path]))
+      const [before, mutation, after] = seen.map(({ body }) => JSON.parse(body.toString()))
+      expect(before).toMatchObject({ query: expect.stringContaining("issue(number: $number) { id url isPinned }"), variables: { owner: "example", repo: "project", number: 4 } })
+      expect(mutation).toMatchObject({ query: expect.stringContaining(`${unpin ? "unpinIssue" : "pinIssue"}(input: { issueId: $id })`), variables: { id: "I_fixture4" } })
+      expect(after).toEqual(before)
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { number: 4, url, isPinned: !unpin, github_write: true } })
+      if (via === "cell") expect(run.direct).toBe("")
+    })
+  }
+
+  test("pinning an already-pinned issue is read-only", async () => {
+    const run = await scenario({ via: "cell", cli: true, cliArgs: ["pin-issue", repo, "4"], issueMode: "pinned" })
+    expect(run.exit).toBe(0)
+    expect(run.seen.filter(({ path }) => path.endsWith("/graphql"))).toHaveLength(1)
+    expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { number: 4, url, isPinned: true, github_write: false } })
+  })
+
+  test("dry runs preview payloads offline, including body-file, labels and the unpin mutation", async () => {
+    const results = await Promise.all([
+      scenario({ via: "cell", cli: true, cliArgs: [...commands[0]!.args, "--dry-run"] }),
+      scenario({ via: "cell", cli: true, cliArgs: ["edit-issue", repo, "4", "--body-file", path.join(import.meta.dir, "fixtures/cell-node-driver.mjs"), "--dry-run"] }),
+      scenario({ via: "cell", cli: true, cliArgs: ["pin-issue", repo, "4", "--unpin", "--dry-run"] }),
+    ])
+    for (const run of results) {
+      expect(run.exit).toBe(0)
+      expect(run.seen).toEqual([])
+      expect(run.direct).toBe("")
+      expect(run.stderr).toBe("")
+      expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, result: { repo, dry_run: true, github_write: false }, next_actions: [] })
+    }
+    expect(JSON.parse(results[0].stdout).result.request).toMatchObject(commands[0]!.body)
+    expect(JSON.parse(results[1].stdout).result.request).toMatchObject({ issue_number: 4, body: await readFile(path.join(import.meta.dir, "fixtures/cell-node-driver.mjs"), "utf8") })
+    expect(JSON.parse(results[2].stdout).result.request).toMatchObject({ lookup: { variables: { number: 4 } }, mutation: { operation: "unpinIssue" } })
+  })
+
+  test("an upstream error cannot echo the direct installation token", async () => {
+    const run = await scenario({ via: "direct", cli: true, cliArgs: commands[0].args.slice(), issueMode: "denied" })
+    expect(run.exit).toBe(1)
+    expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, error: { code: "CREATE_ISSUE_FAILED", message: expect.stringContaining("[REDACTED]") } })
+  })
+
+  const failures = [
+    { args: ["create-issue", repo, "--title", "New title", "--body", "", "--body-file", "missing", "--dry-run"], code: "CREATE_ISSUE_FAILED", message: /not both/, requests: 0 },
+    { args: ["edit-issue", repo, "4", "--dry-run"], code: "EDIT_ISSUE_FAILED", message: /at least one/, requests: 0 },
+    { args: ["pin-issue", repo, "0", "--dry-run"], code: "PIN_ISSUE_FAILED", message: /positive/, requests: 0 },
+    { args: ["create-issue", repo, "--title", "New title"], mode: "denied", code: "CREATE_ISSUE_FAILED", message: /not accessible/, requests: 1 },
+    { args: ["create-issue", repo, "--title", "New title"], mode: "readback-fails", code: "CREATE_ISSUE_FAILED", message: /#4.*read-back failed.*before retrying/, requests: 2 },
+    { args: ["edit-issue", repo, "4", "--state", "closed"], mode: "pr", code: "EDIT_ISSUE_FAILED", message: /is a pull request/, requests: 1 },
+    { args: ["pin-issue", repo, "4"], mode: "pin-mismatch", code: "PIN_ISSUE_FAILED", message: /read-back did not confirm/, requests: 3 },
+  ] as const
+  for (const { args, code, message, requests, ...failure } of failures) test(`${code}: ${message.source}`, async () => {
+    const run = await scenario({ via: "cell", cli: true, cliArgs: [...args], issueMode: "mode" in failure ? failure.mode : "ok" })
+    expect(run.exit).toBe(1)
+    expect(run.seen.filter(({ path }) => path !== "/v1/describe")).toHaveLength(requests)
+    expect(run.direct).toBe("")
+    expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, error: { code, message: expect.stringMatching(message) }, result: null, fix: expect.stringContaining("Issues: write"), next_actions: [] })
+  })
+})
 
 describe("GitHub cell route", () => {
   const trustDriver = async (mode: string, target: string | undefined, cwd: string, searchPath: string) => {
