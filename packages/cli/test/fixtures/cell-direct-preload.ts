@@ -96,6 +96,9 @@ const replacement: typeof fetch = Object.assign(async (input: string | URL | Req
   if (url.pathname === "/app/installations/123/access_tokens") {
     return Response.json({ token: "FAKE-INSTALLATION-TOKEN", expires_at: "2030-01-01T00:00:00Z", permissions: { contents: "write" } })
   }
+  if (process.env.CELL_TEST_ISSUE_ORIGIN && (url.pathname === "/graphql" || url.pathname.startsWith("/repos/example/project/issues"))) {
+    return original(new URL(url.pathname, process.env.CELL_TEST_ISSUE_ORIGIN), init)
+  }
   return Response.json({ full_name: "example/project", direct: true })
 }, { preconnect: original.preconnect })
 globalThis.fetch = replacement
