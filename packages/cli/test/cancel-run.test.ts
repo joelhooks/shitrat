@@ -1,0 +1,95 @@
+import { describe, expect, test } from "bun:test"
+import { generateKeyPairSync } from "node:crypto"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } })
+const base = ["--run", "500", "--workflow", "ship.yml", "--allow-job", "switch", "--allow-job", "queued"]
+const run = async (scenario = "default", args = [...base, "--yes"]) => {
+  const home = await mkdtemp(path.join(tmpdir(), "shitrat-cancel-run-test-"))
+  try {
+    const audit = path.join(home, "requests.json")
+    const proc = Bun.spawn([process.execPath, "--preload", path.join(import.meta.dir, "fixtures/cancel-run-preload.ts"), path.join(import.meta.dir, "../src/cli.ts"), "cancel-run", ...args, "example/project"], {
+      env: { PATH: process.env.PATH, HOME: home, SHITRAT_GITHUB_VIA: "direct", SHITRAT_GITHUB_APP_ID: "123", SHITRAT_GITHUB_PRIVATE_KEY: privateKey, SHITRAT_GITHUB_CLIENT_ID: "test-client", SHITRAT_GITHUB_INSTALLATIONS_JSON: '{"example":123}', CANCEL_RUN_TEST_AUDIT: audit, CANCEL_RUN_TEST_SCENARIO: scenario },
+      stdout: "pipe", stderr: "pipe",
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+    expect(stdout + stderr).not.toContain("FAKE-INSTALLATION-TOKEN")
+    const requests: string[] = JSON.parse(await readFile(audit, "utf8").catch(() => "[]"))
+    const rawLog = await readFile(path.join(home, ".local/state/shitrat/run-cancels.jsonl"), "utf8").catch(() => "")
+    expect(rawLog).not.toContain("FAKE-INSTALLATION-TOKEN")
+    const log = rawLog.trim() ? rawLog.trim().split("\n").map((line) => JSON.parse(line)) : []
+    return { envelope: JSON.parse(stdout), exitCode, posts: requests.filter((r) => r.startsWith("POST /repos/")), log }
+  } finally { await rm(home, { recursive: true, force: true }) }
+}
+const CANCEL = "POST /repos/example/project/actions/runs/500/cancel"
+
+describe("cancel-run CLI (fake HTTP)", () => {
+  test("a run with only allowlisted jobs live cancels and reads back cancelled", async () => {
+    const r = await run()
+    expect(r.exitCode).toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope).toMatchObject({ ok: true, result: { outcome: "cancelled", github_write: true, dry_run: false, status_after: "completed/cancelled" } })
+    expect(r.log).toHaveLength(1)
+    expect(r.log[0]).toMatchObject({ run_id: 500, workflow: "ship.yml", outcome: "cancelled", cancel_attempted: true, status_before: "in_progress" })
+  })
+  for (const args of [base, [...base, "--dry-run"], [...base, "--dry-run", "--yes"]]) test(`dry run reads but never posts (${args.slice(base.length).join(" ") || "default"})`, async () => {
+    const r = await run("default", args)
+    expect(r.exitCode).toBe(0)
+    expect(r.posts).toEqual([])
+    expect(r.envelope.result).toMatchObject({ outcome: "would-cancel", dry_run: true, github_write: false })
+  })
+  for (const scenario of ["deploying-running", "deploying-queued", "deploying-failed"]) test(`a job outside the allowlist that is not skipped refuses (${scenario})`, async () => {
+    const r = await run(scenario)
+    expect(r.exitCode).not.toBe(0)
+    expect(r.posts).toEqual([])
+    expect(r.envelope).toMatchObject({ ok: false, error: { code: "JobsOutsideAllowlist" } })
+    expect(r.envelope.error.message).toContain("deploying")
+    expect(r.log[0]).toMatchObject({ outcome: "refused:JobsOutsideAllowlist", cancel_attempted: false })
+  })
+  test("a deploy that starts between the preview read and the pre-POST read refuses", async () => {
+    const r = await run("deploy-starts-between-reads")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("JobsOutsideAllowlist")
+  })
+  test("a rerun between reads refuses as RunChanged", async () => {
+    const r = await run("rerun-between-reads")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("RunChanged")
+  })
+  test("a run from another workflow refuses", async () => {
+    const r = await run("other-workflow")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("WorkflowMismatch")
+  })
+  test("a completed run refuses", async () => {
+    const r = await run("completed")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("RunCompleted")
+  })
+  test("always() jobs still running after the cancel report cancel-accepted, not success", async () => {
+    const r = await run("always-jobs")
+    expect(r.exitCode).toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope.result.outcome).toBe("cancel-accepted")
+  })
+  test("actions: read previews but cannot cancel", async () => {
+    const preview = await run("actions-read", base)
+    expect(preview.envelope.result.outcome).toBe("would-cancel")
+    const write = await run("actions-read")
+    expect(write.posts).toEqual([])
+    expect(write.envelope.error.code).toBe("PermissionDenied")
+  })
+  test("inputs refuse before authentication", async () => {
+    for (const [args, code] of [
+      [["--workflow", "ship.yml", "--allow-job", "queued"], "InvalidRun"],
+      [["--run", "500", "--allow-job", "queued"], "InvalidWorkflow"],
+      [["--run", "500", "--workflow", "ship.yml"], "InvalidAllowlist"],
+    ] as const) {
+      const r = await run("default", [...args, "--yes"])
+      expect(r.posts).toEqual([])
+      expect(r.envelope.error.code).toBe(code)
+    }
+  })
+})

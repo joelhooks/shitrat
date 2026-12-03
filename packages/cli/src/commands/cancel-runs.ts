@@ -9,7 +9,7 @@ import { createRepoOctokit, parseRepo, type GitHubOctokit, type RepoRef } from "
 import { failure, json, success } from "../response.js"
 import { GitHubCellError, isCellPlaceholder } from "../github-cell.js"
 
-class RunCancelError extends Error {
+export class RunCancelError extends Error {
   constructor(readonly code: string, message: string, readonly resetAt?: string) { super(message) }
 }
 // Only runs that have not started may be cancelled. Cancelling a started run can kill a deploy or preview mid-apply.
@@ -20,7 +20,7 @@ const DEFAULT_MAX = 200
 const MAX_CEILING = 500
 // GitHub settles a cancelled waiting run within seconds: read about every 2 s for about 8 s.
 const READBACK = { reads: 5, intervalMs: 2000 }
-const PERMISSION = "actions: write (previews need at least actions: read)"
+export const PERMISSION = "actions: write (previews need at least actions: read)"
 
 type RunResult = {
   repo: string; run_id: number; workflow: string; head_sha: string | null; created_at: string | null
@@ -35,10 +35,10 @@ const headersOf = (error: unknown): Record<string, string> => {
   if (typeof error !== "object" || error === null || !("response" in error)) return {}
   return (error as { response?: { headers?: Record<string, string> } }).response?.headers ?? {}
 }
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Same capped Retry-After handling as delete-branch: one short cooldown, never a retry of ordinary failures or ambiguous writes.
-const request = async <A>(endpoint: string, run: () => Promise<A>): Promise<A> => {
+export const request = async <A>(endpoint: string, run: () => Promise<A>): Promise<A> => {
   for (let attempt = 0; ; attempt++) {
     try { return await run() } catch (error) {
       const status = statusOf(error)
@@ -109,8 +109,8 @@ const cancelOne = async (octokit: GitHubOctokit, repo: RepoRef, run: ListedRun, 
 
 const REFUSALS = ["StatusNotWaiting", "StatusChanged"]
 
-const runBatch = async (octokit: GitHubOctokit, repo: RepoRef, workflow: string, statuses: WaitingStatus[], cutoff: number, max: number, yes: boolean, logPath: string, actions: string | undefined) => {
-  // Open the audit sink before any cancel. A broken audit sink stops writes, not just reporting.
+// Open the audit sink before any cancel. A broken audit sink stops writes, not just reporting.
+export const openAuditLog = async (logPath: string) => {
   await mkdir(path.dirname(logPath), { recursive: true, mode: 0o700 })
   const directory = await lstat(path.dirname(logPath))
   if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700) fail("AuditLogFailed", "Audit log directory must be a real directory with mode 0700. Choose a private directory; no shared directory permissions were changed.")
@@ -118,6 +118,13 @@ const runBatch = async (octokit: GitHubOctokit, repo: RepoRef, workflow: string,
   try {
     if (!(await log.stat()).isFile()) fail("AuditLogFailed", "Audit log must be a regular file.")
     await log.chmod(0o600)
+  } catch (error) { await log.close(); throw error }
+  return log
+}
+
+const runBatch = async (octokit: GitHubOctokit, repo: RepoRef, workflow: string, statuses: WaitingStatus[], cutoff: number, max: number, yes: boolean, logPath: string, actions: string | undefined) => {
+  const log = await openAuditLog(logPath)
+  try {
     if (actions !== "write" && (yes || actions !== "read")) fail("PermissionDenied", `Installation token lacks ${PERMISSION}. Nothing was listed or cancelled.`)
     const { candidates, afterCutoff } = await listCandidates(octokit, repo, workflow, statuses, cutoff)
     const batch = candidates.slice(0, max)

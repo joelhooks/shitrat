@@ -307,6 +307,24 @@ Every processed run appends a JSONL record with repo, run id, workflow, head SHA
 
 The JSON envelope includes per-run results and outcome counts. A refusal or failure makes the exit code nonzero without stopping later runs. Failures name the endpoint, HTTP status and `actions: write`, without GitHub response bodies or credentials. Rate limits use the same capped Retry-After handling as `delete-branch`: one short wait through the same installation client, then `RateLimited` for the remaining runs. Tests use fake HTTP only.
 
+### Cancel one started run
+
+```sh
+bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml --allow-job queued --allow-job "CI speed" example/project
+# After reviewing the preview, confirm the same inputs.
+bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml --allow-job queued --allow-job "CI speed" --yes example/project
+```
+
+`cancel-run` stops one run that has already started, when the operator can name every job that may be live. Use it for a run stuck before its mutating jobs, such as a deploy workflow waiting on a proof that can never pass. `cancel-runs` refuses started runs and stays the tool for queue clearing.
+
+It defaults to dry run; `--yes` permits the cancel and `--dry-run` always wins. `--run`, `--workflow` and at least one `--allow-job` are required, and they refuse before authentication. The run's `path` must be `.github/workflows/<workflow>`, and a completed run refuses.
+
+The command reads the run and every job of its current attempt. Each job outside `--allow-job` (matched by its display name) must be completed with conclusion `skipped`. A job outside the list that is queued, waiting, running, or completed with any other conclusion refuses as `refused:JobsOutsideAllowlist`, because it may be a deploy about to start, a deploy mid-apply, or a restore that still has to run. Jobs inside the list may be in any state.
+
+A confirmed cancel re-reads the run and its jobs immediately before `POST .../actions/runs/{id}/cancel`. A new attempt refuses as `refused:RunChanged`, and a new blocking job refuses as before. GitHub has no conditional cancel, so a job can still start between that read and the POST. Readback polls up to 12 times about 5 seconds apart. `cancelled` means the run completed as cancelled. `cancel-accepted` means every job that was live at the POST now reads `completed/cancelled` while the run is still running jobs guarded by `always()`, such as an alert or restore. Anything else is `failed:ReadbackMismatch`; inspect the run instead of resending.
+
+Previews need Actions: read and cancels need Actions: write. Every invocation appends one record to the same audit log as `cancel-runs`, under the same rules, with the jobs before and after the cancel.
+
 ## Tags and releases
 
 `tag` and `release` authenticate as the App and read GitHub during preflight. Without `--yes`, they only preview repository writes. `--dry-run` and `--yes` are mutually exclusive. Both commands need repository access; writes need Contents: write permission. They return the JSON envelope and exit nonzero on refusal or read-back failure.

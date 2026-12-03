@@ -53,6 +53,7 @@ import {
 import { runnerCmd, runnerGroupCmd, runnerGroupsCmd, runnerRemoveCmd, runnersCmd, runnerTokenCmd, runnerTokenInvoked } from "./commands/runners.js"
 import { runnerJobsCmd } from "./commands/runner-jobs.js"
 import { deleteBranchCmd } from "./commands/delete-branch.js"
+import { cancelRunCmd } from "./commands/cancel-run.js"
 import { cancelRunsCmd } from "./commands/cancel-runs.js"
 import { inboxCmd } from "./commands/inbox.js"
 import { xCmd } from "./commands/x.js"
@@ -110,6 +111,7 @@ const root = Command.make("shitrat", {}, () =>
               get: "shitrat get <owner/repo> /repos/<owner>/<repo>/<path>[?query]",
               "workflow-state": "shitrat workflow-state <owner/repo> <workflow-file> enable|disable [--dry-run|--yes]",
               cancel_runs: "shitrat cancel-runs <owner/repo> --workflow <file> --created-before <iso> [--status pending|queued|waiting...] [--max <n>] [--log <path>] [--dry-run|--yes]",
+              cancel_run: "shitrat cancel-run <owner/repo> --run <id> --workflow <file> --allow-job <name> [--allow-job <name>...] [--log <path>] [--dry-run|--yes]",
               runner_token: "shitrat runner-token --org <org> (token-only stdout; expiry on stderr)",
               runner_group: "shitrat runner-group --org <org> --name <name> --repo <owner/repo> [--dry-run]",
               runner_groups: "shitrat runner-groups --org <org> [--name <name>]",
@@ -337,6 +339,7 @@ const root = Command.make("shitrat", {}, () =>
     dispatchCmd,
     getCmd,
     workflowStateCmd,
+    cancelRunCmd,
     cancelRunsCmd,
     runnerTokenCmd,
     runnerCmd,
