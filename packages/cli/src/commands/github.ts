@@ -34,7 +34,16 @@ import { attestPushedSha, withAttest } from "../attest.js"
 import { GitHubCellError, isCellPlaceholder } from "../github-cell.js"
 import { gitEnvironment } from "../child-environment.js"
 import { UntrustedSecretsExecutableError } from "../executable-trust.js"
-import { CiReadError, isFailingRun, readChecks, readJobLog, readPullRequestStatus, rerunWorkflowRun } from "../ci-reads.js"
+import {
+  CiReadError,
+  dispatchWorkflow,
+  isFailingRun,
+  parseDispatchInputs,
+  readChecks,
+  readJobLog,
+  readPullRequestStatus,
+  rerunWorkflowRun,
+} from "../ci-reads.js"
 import { labelIssue, setCommitStatus } from "../labels-statuses.js"
 import { createIssue, editIssue, issuePinRequest, setIssuePinned } from "../github-issues.js"
 import { createAnnotatedTag, createGitHubRelease, GitHubReleaseError } from "../github-releases.js"
@@ -1738,6 +1747,68 @@ export const rerunCmd = Command.make(
       ),
     ),
 ).pipe(Command.withDescription("Rerun a GitHub Actions workflow run, or only its failed jobs, as ShitRat"))
+
+export const dispatchCmd = Command.make(
+  "dispatch",
+  {
+    repo: repoArg,
+    workflow: Args.text({ name: "workflow" }).pipe(Args.withDescription("Workflow file name (e.g. ci.yml) or numeric id")),
+    ref: Options.text("ref").pipe(Options.withDescription("Branch or tag to run the workflow on")),
+    input: Options.text("input").pipe(Options.withDescription("Workflow input as key=value; repeat for more"), Options.repeated),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Start the run; every accepted dispatch starts a new run")),
+  },
+  ({ repo, workflow, ref, input, dryRun, yes }) =>
+    Effect.gen(function* () {
+      if (dryRun && yes) return yield* Effect.fail(new CiReadError("INVALID_INPUT", "Use either --dry-run or --yes, not both."))
+      const inputs = yield* Effect.try({ try: () => parseDispatchInputs(input), catch: toError })
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => dispatchWorkflow(octokit, { owner: repoRef.owner, repo: repoRef.repo }, workflow, ref, inputs, !yes),
+        catch: toError,
+      })
+      const inputFlags = Object.keys(inputs).map((key) => ` --input ${key}=<value>`).join("")
+      const params = { repo: { value: repoRef.fullName, required: true }, workflow: { value: workflow, required: true }, ref: { value: ref, required: true } }
+      yield* printSuccess(
+        `dispatch ${repoRef.fullName} ${workflow}`,
+        {
+          repo: repoRef.fullName,
+          ...result,
+          run_id: result.run?.run_id ?? null,
+          dry_run: !yes,
+          github_write: result.changed,
+          ...(yes ? { actor: "shitratgit[bot]", installation_id: token.installationId } : {}),
+        },
+        !result.changed
+          ? [{ command: `dispatch <repo> <workflow> --ref <ref>${inputFlags} --yes`, description: "Start one run as ShitRat after approving this preview", params }]
+          : result.run === null
+            ? [
+                {
+                  command: "checks <repo> <sha>",
+                  description: "GitHub accepted the dispatch without a run id; find the new run on the ref's commit",
+                  params: { repo: { value: repoRef.fullName, required: true }, sha: { value: result.ref_sha, required: true } },
+                },
+              ]
+            : [
+                {
+                  command: "checks <repo> <sha>",
+                  description: "Watch the run's checks on its head sha, then read failing jobs with run-log",
+                  params: { repo: { value: repoRef.fullName, required: true }, sha: { value: result.run.head_sha, required: true } },
+                },
+              ],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(
+          `dispatch ${repo} ${workflow}`,
+          error,
+          "DISPATCH_FAILED",
+          "Verify the workflow file exists on the ref with a workflow_dispatch trigger, inputs match its declared inputs, and the shitratgit app has Actions: write.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Start a workflow_dispatch run as ShitRat; preview by default, --yes to start one run"))
 
 export const editPrCmd = Command.make(
   "edit-pr",

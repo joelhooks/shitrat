@@ -40,6 +40,7 @@ interface Meaning {
   conflict?: string
   // GitHub answers an unknown sha with 422 "No commit found for SHA" rather than 404.
   unknownShaIs422?: boolean
+  unprocessable?: string
 }
 
 // One call, one translation: callers say what a 404, 403 and 409 mean for the thing they asked for.
@@ -55,6 +56,7 @@ const translate = (error: unknown, meaning: Meaning): CiReadError => {
   if (status === 404 || (status === 422 && meaning.unknownShaIs422)) return new CiReadError("NOT_FOUND", meaning.notFound, status)
   if (status === 403) return new CiReadError("PERMISSION_DENIED", `${meaning.forbidden} (GitHub: ${detail})`, status)
   if (status === 409 && meaning.conflict) return new CiReadError("CONFLICT", `${meaning.conflict} (GitHub: ${detail})`, status)
+  if (status === 422 && meaning.unprocessable) return new CiReadError("INVALID_INPUT", `${meaning.unprocessable} (GitHub: ${detail})`, status)
   return new CiReadError("GITHUB_ERROR", detail, status)
 }
 
@@ -303,4 +305,59 @@ export const rerunWorkflowRun = async (
     confirmed = after.run_attempt !== null && before.run_attempt !== null && after.run_attempt > before.run_attempt
   }
   return { ...base, changed: true, github_status: accepted.status, attempt_confirmed: confirmed, readback_reads: reads, after }
+}
+
+export const parseDispatchInputs = (pairs: readonly string[]): Record<string, string> => {
+  const inputs: Record<string, string> = {}
+  for (const pair of pairs) {
+    const at = pair.indexOf("=")
+    const key = at > 0 ? pair.slice(0, at) : ""
+    if (key === "") throw new CiReadError("INVALID_INPUT", `--input ${JSON.stringify(pair)} is not key=value.`)
+    if (key in inputs) throw new CiReadError("INVALID_INPUT", `--input ${key} is given twice.`)
+    inputs[key] = pair.slice(at + 1)
+  }
+  return inputs
+}
+
+// Dispatch is not idempotent: every accepted call starts a new run. The preview reads the workflow and the ref's commit and writes nothing.
+export const dispatchWorkflow = async (
+  octokit: GitHubOctokit,
+  ref: RepoRef,
+  workflow: string,
+  gitRef: string,
+  inputs: Record<string, string>,
+  dryRun: boolean,
+) => {
+  if (workflow.trim() === "" || workflow.includes("/")) {
+    throw new CiReadError("INVALID_INPUT", `${JSON.stringify(workflow)} is not a workflow file name or id; pass e.g. ci.yml.`)
+  }
+  if (gitRef.trim() === "") throw new CiReadError("INVALID_INPUT", "--ref must name a branch or tag.")
+  const repo = `${ref.owner}/${ref.repo}`
+  const meaning: Meaning = {
+    notFound: `Workflow ${workflow} or ref ${gitRef} does not exist in ${repo}.`,
+    forbidden: "GitHub refused the dispatch: it needs Actions: write on the shitratgit app",
+    unprocessable: `GitHub refused to dispatch ${workflow} on ${gitRef}: the workflow needs a workflow_dispatch trigger on that ref, and inputs must match its declared inputs`,
+  }
+  const found = (await call(() => octokit.rest.actions.getWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: workflow }), meaning)).data
+  const commit = (await call(() => octokit.rest.repos.getCommit({ owner: ref.owner, repo: ref.repo, ref: gitRef }), meaning)).data
+  const target = { workflow_id: found.id, name: found.name, path: found.path, state: found.state, ref: gitRef, ref_sha: commit.sha, inputs }
+  if (found.state !== "active") throw new CiReadError("CONFLICT", `Workflow ${found.path} is ${found.state}; enable it before dispatching.`)
+  if (dryRun) return { ...target, changed: false as const, run: null }
+  const accepted = await call(
+    () =>
+      octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+        owner: ref.owner,
+        repo: ref.repo,
+        workflow_id: found.id,
+        ref: gitRef,
+        inputs,
+        return_run_details: true,
+      }),
+    meaning,
+  )
+  const details = accepted.data as { workflow_run_id?: unknown } | undefined
+  const runId = typeof details?.workflow_run_id === "number" ? details.workflow_run_id : null
+  // GitHub reports the run id only when it honours return_run_details; without one, list the workflow's runs instead of guessing.
+  const run = runId === null ? null : runSummary((await call(() => octokit.rest.actions.getWorkflowRun({ owner: ref.owner, repo: ref.repo, run_id: runId }), meaning)).data)
+  return { ...target, changed: true as const, github_status: accepted.status, run }
 }
