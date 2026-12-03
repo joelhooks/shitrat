@@ -37,6 +37,7 @@ import { UntrustedSecretsExecutableError } from "../executable-trust.js"
 import {
   CiReadError,
   dispatchWorkflow,
+  DispatchUnconfirmedError,
   isFailingRun,
   parseDispatchInputs,
   readChecks,
@@ -1775,7 +1776,6 @@ export const dispatchCmd = Command.make(
         {
           repo: repoRef.fullName,
           ...result,
-          run_id: result.run?.run_id ?? null,
           dry_run: !yes,
           github_write: result.changed,
           ...(yes ? { actor: "shitratgit[bot]", installation_id: token.installationId } : {}),
@@ -1786,7 +1786,10 @@ export const dispatchCmd = Command.make(
             ? [
                 {
                   command: "checks <repo> <sha>",
-                  description: "GitHub accepted the dispatch without a run id; find the new run on the ref's commit",
+                  description:
+                    result.run_id === null
+                      ? "GitHub accepted the dispatch without a run id; find the new run on the ref's commit and do not dispatch again"
+                      : `GitHub accepted the dispatch as run ${result.run_id} but the readback failed; read it on the ref's commit and do not dispatch again`,
                   params: { repo: { value: repoRef.fullName, required: true }, sha: { value: result.ref_sha, required: true } },
                 },
               ]
@@ -1800,7 +1803,21 @@ export const dispatchCmd = Command.make(
       )
     }).pipe(
       Effect.catchAll((error) =>
-        printCiFailure(
+        error instanceof DispatchUnconfirmedError
+          ? printFailure(
+              `dispatch ${repo} ${workflow}`,
+              error,
+              error.code,
+              "Do not dispatch again yet: a run may exist. List the workflow's runs on the ref, and dispatch again only if none started after this attempt.",
+              [
+                {
+                  command: "checks <repo> <sha>",
+                  description: "Look for a run of this workflow on the ref's commit before any retry",
+                  params: { repo: { value: repo, required: true }, sha: { value: error.target.ref_sha, required: true } },
+                },
+              ],
+            )
+          : printCiFailure(
           `dispatch ${repo} ${workflow}`,
           error,
           "DISPATCH_FAILED",

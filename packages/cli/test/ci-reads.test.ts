@@ -4,6 +4,7 @@ import {
   ACTIONS_READ_MISSING,
   CiReadError,
   dispatchWorkflow,
+  DispatchUnconfirmedError,
   parseDispatchInputs,
   readChecks,
   readJobLog,
@@ -399,16 +400,17 @@ describe("rerun", () => {
 const probeWorkflow = (state = "active") => ({ id: 77, name: "Probe", path: ".github/workflows/probe.yml", state })
 
 // A dispatchable repo: the workflow and main's commit read back; `dispatch` answers the POST and records its body.
-const dispatchable = (dispatch: Reply, state = "active") => {
+const dispatchable = (dispatch: Reply | (() => Reply), state = "active", runRead: Reply = { body: workflowRun({ id: 91, name: "Probe", status: "queued", conclusion: null }) }) => {
   const bodies: unknown[] = []
   const gh = github({
     "GET /repos/o/r/actions/workflows/probe.yml": { body: probeWorkflow(state) },
     "GET /repos/o/r/commits/main": { body: { sha: SHA } },
+    "GET /repos/o/r/commits/nope": { status: 422, body: { message: "No commit found for SHA: nope" } },
     "POST /repos/o/r/actions/workflows/77/dispatches": (init) => {
       bodies.push(JSON.parse(String(init?.body)))
-      return dispatch
+      return typeof dispatch === "function" ? dispatch() : dispatch
     },
-    "GET /repos/o/r/actions/runs/91": { body: workflowRun({ id: 91, name: "Probe", status: "queued", conclusion: null }) },
+    "GET /repos/o/r/actions/runs/91": runRead,
   })
   return { ...gh, bodies }
 }
@@ -454,10 +456,37 @@ describe("dispatch", () => {
     expect(gh.bodies).toEqual([])
   })
 
-  test("an unknown ref is a typed NOT_FOUND and nothing is posted", async () => {
+  test("an unknown ref, which GitHub answers with 422, is a typed NOT_FOUND naming the ref and nothing is posted", async () => {
     const gh = dispatchable({ status: 204 })
-    await expect(dispatchWorkflow(gh.octokit, ref, "probe.yml", "nope", {}, false)).rejects.toMatchObject({ code: "NOT_FOUND" })
+    const error = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "nope", {}, false).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: "NOT_FOUND", status: 422 })
+    expect((error as Error).message).toContain("Ref nope")
     expect(gh.bodies).toEqual([])
+  })
+
+  test("a failed readback after an accepted dispatch still reports the run id and never throws", async () => {
+    const gh = dispatchable({ status: 200, body: { workflow_run_id: 91 } }, "active", { status: 404, body: { message: "Not Found" } })
+    const result = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false)
+    expect(result).toMatchObject({ changed: true, run_id: 91, run: null })
+    expect(result.changed && result.readback_error).toBeTruthy()
+    expect(gh.bodies).toHaveLength(1)
+  })
+
+  test.each([
+    ["a 502", (): Reply => ({ status: 502, body: { message: "Bad Gateway" } })],
+    [
+      "a dropped connection",
+      (): Reply => {
+        throw new TypeError("socket hang up")
+      },
+    ],
+  ])("%s after the POST is DISPATCH_UNCONFIRMED, says a run may exist, and posts once", async (_name, reply) => {
+    const gh = dispatchable(reply)
+    const error = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DispatchUnconfirmedError)
+    expect(error).toMatchObject({ code: "DISPATCH_UNCONFIRMED", target: { ref_sha: SHA, changed: "unknown" } })
+    expect((error as Error).message).toContain("may have started a run")
+    expect(gh.bodies).toHaveLength(1)
   })
 
   test.each([

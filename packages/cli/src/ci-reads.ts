@@ -5,7 +5,14 @@ interface RepoRef {
   repo: string
 }
 
-export type CiReadErrorCode = "NOT_FOUND" | "PERMISSION_DENIED" | "RATE_LIMITED" | "CONFLICT" | "INVALID_INPUT" | "GITHUB_ERROR"
+export type CiReadErrorCode =
+  | "NOT_FOUND"
+  | "PERMISSION_DENIED"
+  | "RATE_LIMITED"
+  | "CONFLICT"
+  | "INVALID_INPUT"
+  | "GITHUB_ERROR"
+  | "DISPATCH_UNCONFIRMED"
 
 export class CiReadError extends Error {
   constructor(
@@ -339,25 +346,57 @@ export const dispatchWorkflow = async (
     unprocessable: `GitHub refused to dispatch ${workflow} on ${gitRef}: the workflow needs a workflow_dispatch trigger on that ref, and inputs must match its declared inputs`,
   }
   const found = (await call(() => octokit.rest.actions.getWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: workflow }), meaning)).data
-  const commit = (await call(() => octokit.rest.repos.getCommit({ owner: ref.owner, repo: ref.repo, ref: gitRef }), meaning)).data
+  const refMeaning: Meaning = {
+    notFound: `Ref ${gitRef} does not exist in ${repo}.`,
+    forbidden: "GitHub refused the commit read: it needs Contents: read on the shitratgit app",
+    unknownShaIs422: true,
+  }
+  const commit = (await call(() => octokit.rest.repos.getCommit({ owner: ref.owner, repo: ref.repo, ref: gitRef }), refMeaning)).data
   const target = { workflow_id: found.id, name: found.name, path: found.path, state: found.state, ref: gitRef, ref_sha: commit.sha, inputs }
   if (found.state !== "active") throw new CiReadError("CONFLICT", `Workflow ${found.path} is ${found.state}; enable it before dispatching.`)
   if (dryRun) return { ...target, changed: false as const, run: null }
-  const accepted = await call(
-    () =>
-      octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
-        owner: ref.owner,
-        repo: ref.repo,
-        workflow_id: found.id,
-        ref: gitRef,
-        inputs,
-        return_run_details: true,
-      }),
-    meaning,
-  )
+  let accepted: Awaited<ReturnType<typeof octokit.request>>
+  try {
+    accepted = await octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+      owner: ref.owner,
+      repo: ref.repo,
+      workflow_id: found.id,
+      ref: gitRef,
+      inputs,
+      return_run_details: true,
+    })
+  } catch (error) {
+    const status = statusOf(error)
+    // A transport failure or 5xx may follow an accepted dispatch, and GitHub has no idempotency key: say so instead of inviting a retry.
+    if (status === undefined || status >= 500) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new DispatchUnconfirmedError(
+        `The dispatch of ${found.path} on ${gitRef} may have started a run: GitHub gave no clear answer${status === undefined ? "" : ` (HTTP ${status})`}. List the workflow's runs on ${gitRef} before dispatching again. (GitHub: ${detail})`,
+        { ...target, changed: "unknown" as const },
+        status,
+      )
+    }
+    throw translate(error, meaning)
+  }
   const details = accepted.data as { workflow_run_id?: unknown } | undefined
   const runId = typeof details?.workflow_run_id === "number" ? details.workflow_run_id : null
-  // GitHub reports the run id only when it honours return_run_details; without one, list the workflow's runs instead of guessing.
-  const run = runId === null ? null : runSummary((await call(() => octokit.rest.actions.getWorkflowRun({ owner: ref.owner, repo: ref.repo, run_id: runId }), meaning)).data)
-  return { ...target, changed: true as const, github_status: accepted.status, run }
+  const base = { ...target, changed: true as const, github_status: accepted.status, run_id: runId }
+  if (runId === null) return { ...base, run: null, readback_error: null }
+  // The dispatch is accepted from here on: a failed readback is reported, never thrown, so no caller retries into a second run.
+  try {
+    const run = runSummary((await octokit.rest.actions.getWorkflowRun({ owner: ref.owner, repo: ref.repo, run_id: runId })).data)
+    return { ...base, run, readback_error: null }
+  } catch (error) {
+    return { ...base, run: null, readback_error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+export class DispatchUnconfirmedError extends CiReadError {
+  constructor(
+    message: string,
+    readonly target: { workflow_id: number; path: string; ref: string; ref_sha: string; changed: "unknown" },
+    status?: number,
+  ) {
+    super("DISPATCH_UNCONFIRMED", message, status)
+  }
 }
