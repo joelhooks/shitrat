@@ -640,20 +640,34 @@ describe("lock refs", () => {
   const C = "c".repeat(40)
 
   // A ref store with GitHub's rules: create refuses an existing ref, and a non-forced update refuses unless the new sha descends from the current one.
-  const lockRepo = (start: string | null, ancestry: Record<string, string>) => {
+  type Fault = { status: number; message: string; landed: boolean }
+  const lockRepo = (start: string | null, ancestry: Record<string, string>, faults: { post?: Fault; patch?: Fault; read?: () => string | null } = {}) => {
     let head = start
+    const messages: string[] = []
+    const fault = (f: Fault | undefined, write: () => void) => {
+      if (f === undefined) return undefined
+      if (f.landed) write()
+      return { status: f.status, body: { message: f.message } }
+    }
     const descends = (sha: string, from: string) => {
       for (let at: string | undefined = sha; at !== undefined; at = ancestry[at]) if (at === from) return true
       return false
     }
     return {
       head: () => head,
+      messages,
       gh: github({
-        "GET /repos/o/r/git/ref/drovr%2Fdeploy-lock": () =>
-          head === null ? { status: 404, body: { message: "Not Found" } } : { body: { ref: LOCK, object: { sha: head, type: "commit" } } },
+        "GET /repos/o/r/git/ref/drovr%2Fdeploy-lock": () => {
+          const seen = faults.read === undefined ? head : faults.read()
+          return seen === null ? { status: 404, body: { message: "Not Found" } } : { body: { ref: LOCK, object: { sha: seen, type: "commit" } } }
+        },
         "POST /repos/o/r/git/refs": (init) => {
           const body = JSON.parse(String(init?.body)) as { ref: string; sha: string }
           if (head !== null) return { status: 422, body: { message: "Reference already exists" } }
+          const failed = fault(faults.post, () => {
+            head = body.sha
+          })
+          if (failed !== undefined) return failed
           head = body.sha
           return { status: 201, body: { ref: body.ref, object: { sha: body.sha } } }
         },
@@ -662,11 +676,16 @@ describe("lock refs", () => {
           if (body.force !== false) return { status: 500, body: { message: "test refuses a forced update" } }
           if (head === null) return { status: 422, body: { message: "Reference does not exist" } }
           if (!descends(body.sha, head)) return { status: 422, body: { message: "Update is not a fast forward" } }
+          const failed = fault(faults.patch, () => {
+            head = body.sha
+          })
+          if (failed !== undefined) return failed
           head = body.sha
           return { body: { ref: LOCK, object: { sha: body.sha } } }
         },
         "POST /repos/o/r/git/commits": (init) => {
           const body = JSON.parse(String(init?.body)) as { tree: string; parents: string[]; message: string }
+          messages.push(body.message)
           return { status: 201, body: { sha: C, tree: { sha: body.tree }, parents: body.parents.map((sha) => ({ sha })), message: body.message } }
         },
       }),
@@ -713,12 +732,68 @@ describe("lock refs", () => {
       sha: C,
       tree: TREE,
       parents: [A],
-      message: "holder=x",
     })
     expect(repo.gh.requests).toEqual(["POST /repos/o/r/git/commits"])
   })
 
-  test.each(["refs/heads/main", "refs/tags/v1", "refs/pull/1/head", "refs/HEADS/main", "heads/main", "refs/drovr", "refs/drovr/../heads/main", "refs/drovr/x.lock", "refs/drovr/.x", "refs/drovr//x"])(
+  test("two commits from identical input send different messages, so they can never share a sha", async () => {
+    const repo = lockRepo(A, {})
+    const first = await createCommitObject(repo.gh.octokit, ref, { tree: TREE, parent: A, message: "holder=x" }, false)
+    const second = await createCommitObject(repo.gh.octokit, ref, { tree: TREE, parent: A, message: "holder=x" }, false)
+    expect(first.nonce).toMatch(/^[0-9a-f]{32}$/)
+    expect(first.nonce).not.toBe(second.nonce)
+    expect(repo.messages).toEqual([`holder=x\n\nLock-Nonce: ${first.nonce}\n`, `holder=x\n\nLock-Nonce: ${second.nonce}\n`])
+  })
+
+  test.each([
+    ["landed", true],
+    ["did not land", false],
+  ])("a 5xx after a create that %s is REF_UNCONFIRMED with changed unknown", async (_, landed) => {
+    const repo = lockRepo(null, {}, { post: { status: 502, message: "Bad Gateway", landed } })
+    await expect(createLockRef(repo.gh.octokit, ref, LOCK, A, false)).rejects.toMatchObject({
+      code: "REF_UNCONFIRMED",
+      target: { ref: LOCK, sha: A, changed: "unknown" },
+    })
+    expect(repo.head()).toBe(landed ? A : null)
+  })
+
+  test.each([
+    ["landed", true],
+    ["did not land", false],
+  ])("a 5xx after an advance that %s is REF_UNCONFIRMED with changed unknown", async (_, landed) => {
+    const repo = lockRepo(A, { [B]: A }, { patch: { status: 503, message: "Service Unavailable", landed } })
+    await expect(advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "REF_UNCONFIRMED" })
+    expect(repo.head()).toBe(landed ? B : A)
+  })
+
+  test("a create retried after an unconfirmed create that landed reports the lock held, not CONFLICT", async () => {
+    const repo = lockRepo(null, {}, { post: { status: 502, message: "Bad Gateway", landed: true } })
+    await expect(createLockRef(repo.gh.octokit, ref, LOCK, A, false)).rejects.toMatchObject({ code: "REF_UNCONFIRMED" })
+    expect(await createLockRef(repo.gh.octokit, ref, LOCK, A, false)).toMatchObject({ changed: false, holds: true, readback_sha: A })
+    await expect(createLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "CONFLICT" })
+  })
+
+  test("an advance retried after an unconfirmed advance that landed reports the lock held", async () => {
+    const repo = lockRepo(A, { [B]: A }, { patch: { status: 502, message: "Bad Gateway", landed: true } })
+    await expect(advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "REF_UNCONFIRMED" })
+    expect(await advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).toMatchObject({ changed: false, holds: true })
+  })
+
+  test("a 422 Reference cannot be updated is CONFLICT, not INVALID_INPUT", async () => {
+    const repo = lockRepo(A, { [B]: A }, { patch: { status: 422, message: "Reference cannot be updated", landed: false } })
+    await expect(advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(repo.head()).toBe(A)
+  })
+
+  test("a readback showing a later writer reports moved_since, and a failed readback is unconfirmed", async () => {
+    let reads = 0
+    const moved = lockRepo(A, { [B]: A }, { read: () => (++reads === 1 ? A : C) })
+    expect(await advanceLockRef(moved.gh.octokit, ref, LOCK, B, false)).toMatchObject({ changed: true, holds: false, moved_since: true, readback_sha: C })
+    const gone = lockRepo(null, {}, { read: () => null })
+    await expect(createLockRef(gone.gh.octokit, ref, LOCK, A, false)).rejects.toMatchObject({ code: "REF_UNCONFIRMED" })
+  })
+
+  test.each(["refs/heads/main", "refs/tags/v1", "refs/pull/1/head", "refs/HEADS/main", "heads/main", "refs/drovr", "refs/drovr/../heads/main", "refs/drovr/x.lock", "refs/drovr/.x", "refs/drovr//x", "refs/__gh__/x", `refs/drovr/${"x".repeat(250)}`])(
     "%p is refused before any request",
     async (name) => {
       const repo = lockRepo(A, { [B]: A })

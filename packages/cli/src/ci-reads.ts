@@ -13,6 +13,7 @@ export type CiReadErrorCode =
   | "INVALID_INPUT"
   | "GITHUB_ERROR"
   | "DISPATCH_UNCONFIRMED"
+  | "REF_UNCONFIRMED"
 
 export class CiReadError extends Error {
   constructor(
@@ -472,13 +473,15 @@ const requireSha = (value: string, what: string) => {
 
 // Lock refs live outside every namespace git or GitHub gives meaning to, so these commands can never move a branch, tag or pull ref.
 const LOCK_REF = /^refs\/([A-Za-z0-9_-]+)((?:\/[A-Za-z0-9_.-]+)+)$/
-const RESERVED_NAMESPACES = new Set(["heads", "tags", "pull", "remotes", "notes", "stash", "replace", "original"])
+const RESERVED_NAMESPACES = new Set(["heads", "tags", "pull", "remotes", "notes", "stash", "replace", "original", "__gh__"])
+const MAX_LOCK_REF = 255
 
 export const requireLockRef = (name: string): string => {
   const match = LOCK_REF.exec(name)
   const segments = match?.[2]?.split("/").slice(1) ?? []
   if (
     !match ||
+    name.length > MAX_LOCK_REF ||
     RESERVED_NAMESPACES.has(match[1]!.toLowerCase()) ||
     segments.some((segment) => segment.startsWith(".") || segment.endsWith(".") || segment.endsWith(".lock") || segment.includes(".."))
   )
@@ -502,6 +505,45 @@ const readLockRef = async (octokit: GitHubOctokit, ref: RepoRef, short: string) 
 
 const MAX_COMMIT_MESSAGE = 4096
 
+// Every lock commit carries a fresh random nonce, so no two git-commit calls ever produce the same sha. Without it, two writers signing as
+// the same app in the same second with the same tree, parent and message would build one sha, and both fast-forwards to it would return 200.
+const lockNonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")
+
+// A write GitHub may or may not have applied: a 5xx or transport failure after the POST or PATCH, or a readback that failed after it.
+export class RefUnconfirmedError extends CiReadError {
+  constructor(
+    message: string,
+    readonly target: { ref: string; sha: string; changed: "unknown" },
+    status?: number,
+  ) {
+    super("REF_UNCONFIRMED", message, status)
+  }
+}
+
+const unconfirmed = (name: string, sha: string, error: unknown) => {
+  const status = statusOf(error)
+  return new RefUnconfirmedError(
+    `GitHub gave no clear answer${status === undefined ? "" : ` (HTTP ${status})`} on moving ${name} to ${sha}; the write may have landed. Read the ref: if it holds ${sha} you hold it, otherwise decide from what it holds. (GitHub: ${messageOf(error)})`,
+    { ref: name, sha, changed: "unknown" },
+    status,
+  )
+}
+
+const isUnclear = (error: unknown) => {
+  const status = statusOf(error)
+  return status === undefined || status >= 500
+}
+
+const readBack = async (octokit: GitHubOctokit, ref: RepoRef, short: string, name: string, sha: string) => {
+  try {
+    const readback = await readLockRef(octokit, ref, short)
+    if (readback === null) throw new Error(`${name} does not read back after GitHub accepted the write`)
+    return { readback_sha: readback, holds: readback === sha, moved_since: readback !== sha }
+  } catch (error) {
+    throw unconfirmed(name, sha, error)
+  }
+}
+
 // A commit object only, never a ref move: the lock protocol builds each take, takeover and release as one of these, then moves the lock ref to it.
 export const createCommitObject = async (
   octokit: GitHubOctokit,
@@ -515,15 +557,17 @@ export const createCommitObject = async (
   if (commit.message.trim() === "") throw new CiReadError("INVALID_INPUT", "--message must not be empty.")
   if (commit.message.length > MAX_COMMIT_MESSAGE) throw new CiReadError("INVALID_INPUT", `--message is longer than ${MAX_COMMIT_MESSAGE} characters.`)
   const parents = commit.parent === undefined ? [] : [commit.parent]
-  if (dryRun) return { changed: false as const, would_create: { tree: commit.tree, parents, message: commit.message } }
+  if (dryRun) return { changed: false as const, would_create: { tree: commit.tree, parents, message: commit.message, nonce: "added at --yes" } }
+  const nonce = lockNonce()
+  const message = `${commit.message.replace(/\n+$/, "")}\n\nLock-Nonce: ${nonce}\n`
   const created = (
-    await call(() => octokit.rest.git.createCommit({ owner: ref.owner, repo: ref.repo, tree: commit.tree, parents, message: commit.message }), {
+    await call(() => octokit.rest.git.createCommit({ owner: ref.owner, repo: ref.repo, tree: commit.tree, parents, message }), {
       notFound: `${ref.owner}/${ref.repo} does not exist or the shitratgit app cannot see it.`,
       forbidden: "GitHub refused the commit: it needs Contents: write on the shitratgit app",
       unprocessable: "GitHub refused the commit: the tree and the parent must both exist in the repository",
     })
   ).data
-  return { changed: true as const, sha: created.sha, tree: created.tree.sha, parents: created.parents.map((parent) => parent.sha), message: created.message }
+  return { changed: true as const, sha: created.sha, tree: created.tree.sha, parents: created.parents.map((parent) => parent.sha), message: created.message, nonce }
 }
 
 // Create a lock ref only where none exists. GitHub refuses a second create with 422, which is what makes the first take atomic.
@@ -538,17 +582,19 @@ export const createLockRef = async (octokit: GitHubOctokit, ref: RepoRef, name: 
   try {
     await octokit.rest.git.createRef({ owner: ref.owner, repo: ref.repo, ref: name, sha })
   } catch (error) {
-    if (statusOf(error) === 422 && /already exists/i.test(messageOf(error)))
-      throw new CiReadError("CONFLICT", `${name} already exists: read it, then advance it from the sha it holds. (GitHub: ${messageOf(error)})`, 422)
+    if (isUnclear(error)) throw unconfirmed(name, sha, error)
+    if (statusOf(error) === 422 && /already exists/i.test(messageOf(error))) {
+      const current = await readLockRef(octokit, ref, short)
+      if (current === sha) return { ref: name, changed: false as const, sha, readback_sha: current, holds: true, moved_since: false }
+      throw new CiReadError("CONFLICT", `${name} already exists at ${current ?? "an unreadable sha"}: read it, then advance it from the sha it holds. (GitHub: ${messageOf(error)})`, 422)
+    }
     throw translate(error, {
       notFound: `${ref.owner}/${ref.repo} does not exist or the shitratgit app cannot see it.`,
       forbidden: "GitHub refused the ref create: it needs Contents: write on the shitratgit app, and a ruleset may restrict this namespace",
       unprocessable: `GitHub refused to create ${name}: ${sha} must be an object in the repository`,
     })
   }
-  const readback = await readLockRef(octokit, ref, short)
-  if (readback === null) throw new CiReadError("GITHUB_ERROR", `GitHub accepted ${name} but it does not read back; read it again before acting.`)
-  return { ref: name, changed: true as const, sha, readback_sha: readback }
+  return { ref: name, changed: true as const, sha, ...(await readBack(octokit, ref, short, name, sha)) }
 }
 
 // Move a lock ref forward, never by force. GitHub refuses unless the new sha descends from where the ref points now, so a commit built on the
@@ -559,21 +605,20 @@ export const advanceLockRef = async (octokit: GitHubOctokit, ref: RepoRef, name:
   requireSha(sha, "--sha")
   const before = await readLockRef(octokit, ref, short)
   if (before === null) throw new CiReadError("NOT_FOUND", `${name} does not exist; create it instead of advancing it.`, 404)
-  if (before === sha) return { ref: name, changed: false as const, before_sha: before, sha }
+  if (before === sha) return { ref: name, changed: false as const, before_sha: before, sha, readback_sha: before, holds: true, moved_since: false }
   if (dryRun) return { ref: name, changed: false as const, before_sha: before, would_advance_to: sha }
   try {
     await octokit.rest.git.updateRef({ owner: ref.owner, repo: ref.repo, ref: short, sha, force: false })
   } catch (error) {
-    if (statusOf(error) === 422 && /fast.forward/i.test(messageOf(error)))
-      throw new CiReadError("CONFLICT", `${name} moved, or ${sha} does not descend from it: read the ref again before deciding. (GitHub: ${messageOf(error)})`, 422)
+    if (isUnclear(error)) throw unconfirmed(name, sha, error)
     if (statusOf(error) === 422 && /does not exist/i.test(messageOf(error))) throw new CiReadError("NOT_FOUND", `${name} no longer exists.`, 422)
+    if (statusOf(error) === 422)
+      throw new CiReadError("CONFLICT", `${name} moved, or ${sha} does not descend from it: read the ref again before deciding. (GitHub: ${messageOf(error)})`, 422)
     throw translate(error, {
       notFound: `${name} does not exist.`,
       forbidden: "GitHub refused the ref update: it needs Contents: write on the shitratgit app, and a ruleset may restrict this namespace",
       unprocessable: `GitHub refused to move ${name} to ${sha}`,
     })
   }
-  const readback = await readLockRef(octokit, ref, short)
-  if (readback === null) throw new CiReadError("GITHUB_ERROR", `GitHub accepted the move of ${name} but it no longer reads back; read it again before acting.`)
-  return { ref: name, changed: true as const, before_sha: before, sha, readback_sha: readback }
+  return { ref: name, changed: true as const, before_sha: before, sha, ...(await readBack(octokit, ref, short, name, sha)) }
 }

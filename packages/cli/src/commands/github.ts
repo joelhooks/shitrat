@@ -2868,7 +2868,9 @@ const lockRefFix = (error: unknown, otherwise: string) =>
     ? "Grant the shitratgit GitHub App Contents: write, and check no ruleset restricts this ref namespace. Do not fall back to a personal token."
     : error instanceof CiReadError && error.code === "CONFLICT"
       ? "Another writer moved the ref first. Read it again with get, then decide from what it holds now; never force it."
-      : otherwise
+      : error instanceof CiReadError && error.code === "REF_UNCONFIRMED"
+        ? "Do not assume either outcome. Read the ref with get: if it holds your sha you hold it; otherwise decide from what it holds."
+        : otherwise
 
 export const gitCommitCmd = Command.make(
   "git-commit",
@@ -2876,7 +2878,9 @@ export const gitCommitCmd = Command.make(
     repo: repoArg,
     tree: Options.text("tree").pipe(Options.withDescription("Full sha of a tree already in the repository")),
     parent: Options.text("parent").pipe(Options.optional, Options.withDescription("Full sha of the one parent commit; omit for a root commit")),
-    message: Options.text("message").pipe(Options.withDescription("Commit message, at most 4096 characters")),
+    message: Options.text("message").pipe(
+      Options.withDescription("Commit message, at most 4096 characters; shitrat appends a random Lock-Nonce trailer so every call yields a unique sha"),
+    ),
     dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
     yes: Options.boolean("yes").pipe(Options.withDescription("Create the commit object")),
   },
