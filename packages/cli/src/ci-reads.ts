@@ -401,7 +401,9 @@ export class DispatchUnconfirmedError extends CiReadError {
   }
 }
 
-const repoPathPattern = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[A-Za-z0-9_.\-/%]*)?(\?[A-Za-z0-9_.\-=&%,+:]*)?$/
+const repoPathPattern = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[A-Za-z0-9_.\-/%]*)?(\?[A-Za-z0-9_.\-=&%,+]*)?$/
+
+const isDotSegment = (segment: string) => /^\.+$/.test(segment)
 
 // A read-only GET scoped to one repository: callers that need a field no command prints read it here instead of reaching for a personal token.
 export const readRepoPath = async (octokit: GitHubOctokit, ref: RepoRef, path: string) => {
@@ -409,6 +411,8 @@ export const readRepoPath = async (octokit: GitHubOctokit, ref: RepoRef, path: s
   const segments = (match?.[3] ?? "").split("/").slice(1)
   if (
     !match ||
+    isDotSegment(match[1]!) ||
+    isDotSegment(match[2]!) ||
     match[1]!.toLowerCase() !== ref.owner.toLowerCase() ||
     match[2]!.toLowerCase() !== ref.repo.toLowerCase() ||
     segments.some((segment) => segment === "" || segment === "." || segment === ".." || /%2e|%2f/i.test(segment))
@@ -427,7 +431,8 @@ const wantedState = (action: WorkflowSwitch) => (action === "enable" ? "active" 
 
 // Enable or disable one workflow: read the state first, write only when it differs, and read it back so the caller sees GitHub's answer, not ours.
 export const setWorkflowState = async (octokit: GitHubOctokit, ref: RepoRef, workflow: string, action: WorkflowSwitch, dryRun: boolean) => {
-  if (workflow.includes("/")) throw new CiReadError("INVALID_INPUT", `Pass the workflow file name (e.g. ship.yml) or numeric id, not a path: ${workflow}.`)
+  if (workflow.trim() === "" || workflow.includes("/") || isDotSegment(workflow))
+    throw new CiReadError("INVALID_INPUT", `Pass the workflow file name (e.g. ship.yml) or numeric id, not a path: ${workflow}.`)
   const repo = `${ref.owner}/${ref.repo}`
   const meaning: Meaning = {
     notFound: `Workflow ${workflow} does not exist in ${repo}.`,
