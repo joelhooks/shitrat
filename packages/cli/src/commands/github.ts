@@ -38,6 +38,8 @@ import {
   CiReadError,
   dispatchWorkflow,
   DispatchUnconfirmedError,
+  readRepoPath,
+  setWorkflowState,
   isFailingRun,
   parseDispatchInputs,
   readChecks,
@@ -2785,3 +2787,72 @@ export const reviewCmd = Command.make(
       ),
     ),
 ).pipe(Command.withDescription("Create a pull request review as ShitRat"))
+
+export const getCmd = Command.make(
+  "get",
+  {
+    repo: repoArg,
+    path: Args.text({ name: "path" }).pipe(Args.withDescription("REST path under /repos/<owner>/<repo>, with an optional query string")),
+  },
+  ({ repo, path }) =>
+    Effect.gen(function* () {
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => readRepoPath(octokit, { owner: repoRef.owner, repo: repoRef.repo }, path),
+        catch: toError,
+      })
+      yield* printSuccess(`get ${repoRef.fullName} ${path}`, { repo: repoRef.fullName, ...result })
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(
+          `get ${repo} ${path}`,
+          error,
+          "GET_FAILED",
+          error instanceof CiReadError && error.code === "PERMISSION_DENIED"
+            ? "The shitratgit app lacks the permission this path needs; ask the app owner. Do not fall back to a personal token."
+            : "Check the path against GitHub's REST docs; get reads only paths under the named repository.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Read one GitHub REST path under a repository as ShitRat; GET only"))
+
+export const workflowStateCmd = Command.make(
+  "workflow-state",
+  {
+    repo: repoArg,
+    workflow: Args.text({ name: "workflow" }).pipe(Args.withDescription("Workflow file name (e.g. ship.yml) or numeric id")),
+    action: Args.choice([["enable", "enable"], ["disable", "disable"]] as const, { name: "action" }).pipe(Args.withDescription("enable or disable")),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Change the workflow's state")),
+  },
+  ({ repo, workflow, action, dryRun, yes }) =>
+    Effect.gen(function* () {
+      if (dryRun && yes) return yield* Effect.fail(new CiReadError("INVALID_INPUT", "Use either --dry-run or --yes, not both."))
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => setWorkflowState(octokit, { owner: repoRef.owner, repo: repoRef.repo }, workflow, action, !yes),
+        catch: toError,
+      })
+      const params = { repo: { value: repoRef.fullName, required: true }, workflow: { value: workflow, required: true } }
+      yield* printSuccess(
+        `workflow-state ${repoRef.fullName} ${workflow} ${action}`,
+        { repo: repoRef.fullName, installation_id: token.installationId, ...result, dry_run: !yes, github_write: result.changed },
+        "would_set" in result
+          ? [{ command: `workflow-state <repo> <workflow> ${action} --yes`, description: `Set ${result.path} to ${result.would_set}`, params }]
+          : [],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(
+          `workflow-state ${repo} ${workflow} ${action}`,
+          error,
+          "WORKFLOW_STATE_FAILED",
+          error instanceof CiReadError && error.code === "PERMISSION_DENIED"
+            ? "Grant the shitratgit GitHub App Actions: write. Do not fall back to a personal token."
+            : "Verify the workflow file exists and read its state again before retrying.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Enable or disable a GitHub Actions workflow as ShitRat; preview by default, --yes to change"))

@@ -400,3 +400,53 @@ export class DispatchUnconfirmedError extends CiReadError {
     super("DISPATCH_UNCONFIRMED", message, status)
   }
 }
+
+const repoPathPattern = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[A-Za-z0-9_.\-/%]*)?(\?[A-Za-z0-9_.\-=&%,+:]*)?$/
+
+// A read-only GET scoped to one repository: callers that need a field no command prints read it here instead of reaching for a personal token.
+export const readRepoPath = async (octokit: GitHubOctokit, ref: RepoRef, path: string) => {
+  const match = repoPathPattern.exec(path)
+  const segments = (match?.[3] ?? "").split("/").slice(1)
+  if (
+    !match ||
+    match[1]!.toLowerCase() !== ref.owner.toLowerCase() ||
+    match[2]!.toLowerCase() !== ref.repo.toLowerCase() ||
+    segments.some((segment) => segment === "" || segment === "." || segment === ".." || /%2e|%2f/i.test(segment))
+  )
+    throw new CiReadError("INVALID_INPUT", `${path} is not a path under /repos/${ref.owner}/${ref.repo}; get reads only the named repository.`)
+  const response = await call(() => octokit.request(`GET ${path}`), {
+    notFound: `GitHub has nothing at ${path}.`,
+    forbidden: `GitHub refused ${path} for the shitratgit app`,
+  })
+  return { path, github_status: response.status, data: response.data as unknown }
+}
+
+export type WorkflowSwitch = "enable" | "disable"
+
+const wantedState = (action: WorkflowSwitch) => (action === "enable" ? "active" : "disabled_manually")
+
+// Enable or disable one workflow: read the state first, write only when it differs, and read it back so the caller sees GitHub's answer, not ours.
+export const setWorkflowState = async (octokit: GitHubOctokit, ref: RepoRef, workflow: string, action: WorkflowSwitch, dryRun: boolean) => {
+  if (workflow.includes("/")) throw new CiReadError("INVALID_INPUT", `Pass the workflow file name (e.g. ship.yml) or numeric id, not a path: ${workflow}.`)
+  const repo = `${ref.owner}/${ref.repo}`
+  const meaning: Meaning = {
+    notFound: `Workflow ${workflow} does not exist in ${repo}.`,
+    forbidden: "GitHub refused the workflow change: it needs Actions: write on the shitratgit app",
+  }
+  const before = (await call(() => octokit.rest.actions.getWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: workflow }), meaning)).data
+  const target = { workflow_id: before.id, path: before.path, name: before.name, action, state_before: before.state }
+  if (before.state === wantedState(action) || (action === "disable" && before.state.startsWith("disabled")))
+    return { ...target, changed: false as const, state: before.state }
+  if (dryRun) return { ...target, changed: false as const, state: before.state, would_set: wantedState(action) }
+  await call(
+    () =>
+      action === "enable"
+        ? octokit.rest.actions.enableWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: before.id })
+        : octokit.rest.actions.disableWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: before.id }),
+    meaning,
+  )
+  const after = (await call(() => octokit.rest.actions.getWorkflow({ owner: ref.owner, repo: ref.repo, workflow_id: before.id }), meaning)).data
+  if (after.state !== wantedState(action))
+    throw new CiReadError("GITHUB_ERROR", `GitHub accepted the ${action} of ${before.path} but it reads back as ${after.state}; read it again before acting.`)
+  return { ...target, changed: true as const, state: after.state }
+}
