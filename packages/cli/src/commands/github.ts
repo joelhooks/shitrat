@@ -35,7 +35,10 @@ import { GitHubCellError, isCellPlaceholder } from "../github-cell.js"
 import { gitEnvironment } from "../child-environment.js"
 import { UntrustedSecretsExecutableError } from "../executable-trust.js"
 import {
+  advanceLockRef,
   CiReadError,
+  createCommitObject,
+  createLockRef,
   dispatchWorkflow,
   DispatchUnconfirmedError,
   readRepoPath,
@@ -2856,3 +2859,112 @@ export const workflowStateCmd = Command.make(
       ),
     ),
 ).pipe(Command.withDescription("Enable or disable a GitHub Actions workflow as ShitRat; preview by default, --yes to change"))
+
+const previewOrYes = (dryRun: boolean, yes: boolean) =>
+  dryRun && yes ? Effect.fail(new CiReadError("INVALID_INPUT", "Use either --dry-run or --yes, not both.")) : Effect.void
+
+const lockRefFix = (error: unknown, otherwise: string) =>
+  error instanceof CiReadError && error.code === "PERMISSION_DENIED"
+    ? "Grant the shitratgit GitHub App Contents: write, and check no ruleset restricts this ref namespace. Do not fall back to a personal token."
+    : error instanceof CiReadError && error.code === "CONFLICT"
+      ? "Another writer moved the ref first. Read it again with get, then decide from what it holds now; never force it."
+      : otherwise
+
+export const gitCommitCmd = Command.make(
+  "git-commit",
+  {
+    repo: repoArg,
+    tree: Options.text("tree").pipe(Options.withDescription("Full sha of a tree already in the repository")),
+    parent: Options.text("parent").pipe(Options.optional, Options.withDescription("Full sha of the one parent commit; omit for a root commit")),
+    message: Options.text("message").pipe(Options.withDescription("Commit message, at most 4096 characters")),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Create the commit object")),
+  },
+  ({ repo, tree, parent, message, dryRun, yes }) =>
+    Effect.gen(function* () {
+      yield* previewOrYes(dryRun, yes)
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          createCommitObject(octokit, { owner: repoRef.owner, repo: repoRef.repo }, { tree, parent: optionToUndefined(parent), message }, !yes),
+        catch: toError,
+      })
+      const params = { repo: { value: repoRef.fullName, required: true } }
+      yield* printSuccess(
+        `git-commit ${repoRef.fullName}`,
+        { repo: repoRef.fullName, installation_id: token.installationId, ...result, dry_run: !yes, github_write: result.changed },
+        result.changed ? [] : [{ command: "git-commit <repo> --tree <sha> [--parent <sha>] --message <text> --yes", description: "Create this commit object", params }],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(`git-commit ${repo}`, error, "GIT_COMMIT_FAILED", lockRefFix(error, "Check that the tree and parent shas exist in the repository.")),
+      ),
+    ),
+).pipe(Command.withDescription("Create one commit object as ShitRat without moving any ref; preview by default, --yes to create"))
+
+const lockRefArg = Args.text({ name: "ref" }).pipe(Args.withDescription("Lock ref, refs/<namespace>/<name>, never under heads, tags or pull"))
+
+export const refCreateCmd = Command.make(
+  "ref-create",
+  {
+    repo: repoArg,
+    ref: lockRefArg,
+    sha: Options.text("sha").pipe(Options.withDescription("Full sha the new ref points at")),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Create the ref")),
+  },
+  ({ repo, ref, sha, dryRun, yes }) =>
+    Effect.gen(function* () {
+      yield* previewOrYes(dryRun, yes)
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => createLockRef(octokit, { owner: repoRef.owner, repo: repoRef.repo }, ref, sha, !yes),
+        catch: toError,
+      })
+      const params = { repo: { value: repoRef.fullName, required: true }, ref: { value: ref, required: true } }
+      yield* printSuccess(
+        `ref-create ${repoRef.fullName} ${ref}`,
+        { repo: repoRef.fullName, installation_id: token.installationId, ...result, dry_run: !yes, github_write: result.changed },
+        "would_create" in result && result.would_create !== null
+          ? [{ command: "ref-create <repo> <ref> --sha <sha> --yes", description: `Create ${ref}`, params }]
+          : [],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(`ref-create ${repo} ${ref}`, error, "REF_CREATE_FAILED", lockRefFix(error, "Check the sha exists in the repository.")),
+      ),
+    ),
+).pipe(Command.withDescription("Create a lock ref only if it does not exist (CONFLICT if it does); preview by default, --yes to create"))
+
+export const refAdvanceCmd = Command.make(
+  "ref-advance",
+  {
+    repo: repoArg,
+    ref: lockRefArg,
+    sha: Options.text("sha").pipe(Options.withDescription("Full sha of a commit that descends from where the ref points now")),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Move the ref forward")),
+  },
+  ({ repo, ref, sha, dryRun, yes }) =>
+    Effect.gen(function* () {
+      yield* previewOrYes(dryRun, yes)
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => advanceLockRef(octokit, { owner: repoRef.owner, repo: repoRef.repo }, ref, sha, !yes),
+        catch: toError,
+      })
+      const params = { repo: { value: repoRef.fullName, required: true }, ref: { value: ref, required: true } }
+      yield* printSuccess(
+        `ref-advance ${repoRef.fullName} ${ref}`,
+        { repo: repoRef.fullName, installation_id: token.installationId, ...result, dry_run: !yes, github_write: result.changed },
+        "would_advance_to" in result ? [{ command: "ref-advance <repo> <ref> --sha <sha> --yes", description: `Move ${ref} forward`, params }] : [],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(`ref-advance ${repo} ${ref}`, error, "REF_ADVANCE_FAILED", lockRefFix(error, "Read the ref again before retrying.")),
+      ),
+    ),
+).pipe(Command.withDescription("Fast-forward a lock ref, never by force (CONFLICT if it moved); preview by default, --yes to move"))

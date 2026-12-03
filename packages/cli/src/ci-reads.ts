@@ -463,3 +463,117 @@ export const setWorkflowState = async (octokit: GitHubOctokit, ref: RepoRef, wor
     throw new CiReadError("GITHUB_ERROR", `GitHub accepted the ${action} of ${before.path} but it reads back as ${after.state}; read it again before acting.`)
   return { ...target, changed: true as const, state: after.state }
 }
+
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+const requireSha = (value: string, what: string) => {
+  if (!FULL_SHA.test(value)) throw new CiReadError("INVALID_INPUT", `${what} must be a full 40-character lowercase sha, not ${JSON.stringify(value)}.`)
+}
+
+// Lock refs live outside every namespace git or GitHub gives meaning to, so these commands can never move a branch, tag or pull ref.
+const LOCK_REF = /^refs\/([A-Za-z0-9_-]+)((?:\/[A-Za-z0-9_.-]+)+)$/
+const RESERVED_NAMESPACES = new Set(["heads", "tags", "pull", "remotes", "notes", "stash", "replace", "original"])
+
+export const requireLockRef = (name: string): string => {
+  const match = LOCK_REF.exec(name)
+  const segments = match?.[2]?.split("/").slice(1) ?? []
+  if (
+    !match ||
+    RESERVED_NAMESPACES.has(match[1]!.toLowerCase()) ||
+    segments.some((segment) => segment.startsWith(".") || segment.endsWith(".") || segment.endsWith(".lock") || segment.includes(".."))
+  )
+    throw new CiReadError(
+      "INVALID_INPUT",
+      `${JSON.stringify(name)} is not a lock ref: pass refs/<namespace>/<name> outside heads, tags, pull and the other git namespaces, e.g. refs/drovr/deploy-lock.`,
+    )
+  return name.slice("refs/".length)
+}
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+const readLockRef = async (octokit: GitHubOctokit, ref: RepoRef, short: string) => {
+  try {
+    return (await octokit.rest.git.getRef({ owner: ref.owner, repo: ref.repo, ref: short })).data.object.sha
+  } catch (error) {
+    if (statusOf(error) === 404) return null
+    throw translate(error, { notFound: `refs/${short} does not exist.`, forbidden: "GitHub refused the ref read: it needs Contents: read on the shitratgit app" })
+  }
+}
+
+const MAX_COMMIT_MESSAGE = 4096
+
+// A commit object only, never a ref move: the lock protocol builds each take, takeover and release as one of these, then moves the lock ref to it.
+export const createCommitObject = async (
+  octokit: GitHubOctokit,
+  ref: RepoRef,
+  commit: { tree: string; parent: string | undefined; message: string },
+  dryRun: boolean,
+) => {
+  requireRealRepo(ref)
+  requireSha(commit.tree, "--tree")
+  if (commit.parent !== undefined) requireSha(commit.parent, "--parent")
+  if (commit.message.trim() === "") throw new CiReadError("INVALID_INPUT", "--message must not be empty.")
+  if (commit.message.length > MAX_COMMIT_MESSAGE) throw new CiReadError("INVALID_INPUT", `--message is longer than ${MAX_COMMIT_MESSAGE} characters.`)
+  const parents = commit.parent === undefined ? [] : [commit.parent]
+  if (dryRun) return { changed: false as const, would_create: { tree: commit.tree, parents, message: commit.message } }
+  const created = (
+    await call(() => octokit.rest.git.createCommit({ owner: ref.owner, repo: ref.repo, tree: commit.tree, parents, message: commit.message }), {
+      notFound: `${ref.owner}/${ref.repo} does not exist or the shitratgit app cannot see it.`,
+      forbidden: "GitHub refused the commit: it needs Contents: write on the shitratgit app",
+      unprocessable: "GitHub refused the commit: the tree and the parent must both exist in the repository",
+    })
+  ).data
+  return { changed: true as const, sha: created.sha, tree: created.tree.sha, parents: created.parents.map((parent) => parent.sha), message: created.message }
+}
+
+// Create a lock ref only where none exists. GitHub refuses a second create with 422, which is what makes the first take atomic.
+export const createLockRef = async (octokit: GitHubOctokit, ref: RepoRef, name: string, sha: string, dryRun: boolean) => {
+  requireRealRepo(ref)
+  const short = requireLockRef(name)
+  requireSha(sha, "--sha")
+  if (dryRun) {
+    const current = await readLockRef(octokit, ref, short)
+    return { ref: name, changed: false as const, current_sha: current, would_create: current === null ? sha : null }
+  }
+  try {
+    await octokit.rest.git.createRef({ owner: ref.owner, repo: ref.repo, ref: name, sha })
+  } catch (error) {
+    if (statusOf(error) === 422 && /already exists/i.test(messageOf(error)))
+      throw new CiReadError("CONFLICT", `${name} already exists: read it, then advance it from the sha it holds. (GitHub: ${messageOf(error)})`, 422)
+    throw translate(error, {
+      notFound: `${ref.owner}/${ref.repo} does not exist or the shitratgit app cannot see it.`,
+      forbidden: "GitHub refused the ref create: it needs Contents: write on the shitratgit app, and a ruleset may restrict this namespace",
+      unprocessable: `GitHub refused to create ${name}: ${sha} must be an object in the repository`,
+    })
+  }
+  const readback = await readLockRef(octokit, ref, short)
+  if (readback === null) throw new CiReadError("GITHUB_ERROR", `GitHub accepted ${name} but it does not read back; read it again before acting.`)
+  return { ref: name, changed: true as const, sha, readback_sha: readback }
+}
+
+// Move a lock ref forward, never by force. GitHub refuses unless the new sha descends from where the ref points now, so a commit built on the
+// sha a caller read can land only if no one else moved the ref since: two writers racing from the same read cannot both win.
+export const advanceLockRef = async (octokit: GitHubOctokit, ref: RepoRef, name: string, sha: string, dryRun: boolean) => {
+  requireRealRepo(ref)
+  const short = requireLockRef(name)
+  requireSha(sha, "--sha")
+  const before = await readLockRef(octokit, ref, short)
+  if (before === null) throw new CiReadError("NOT_FOUND", `${name} does not exist; create it instead of advancing it.`, 404)
+  if (before === sha) return { ref: name, changed: false as const, before_sha: before, sha }
+  if (dryRun) return { ref: name, changed: false as const, before_sha: before, would_advance_to: sha }
+  try {
+    await octokit.rest.git.updateRef({ owner: ref.owner, repo: ref.repo, ref: short, sha, force: false })
+  } catch (error) {
+    if (statusOf(error) === 422 && /fast.forward/i.test(messageOf(error)))
+      throw new CiReadError("CONFLICT", `${name} moved, or ${sha} does not descend from it: read the ref again before deciding. (GitHub: ${messageOf(error)})`, 422)
+    if (statusOf(error) === 422 && /does not exist/i.test(messageOf(error))) throw new CiReadError("NOT_FOUND", `${name} no longer exists.`, 422)
+    throw translate(error, {
+      notFound: `${name} does not exist.`,
+      forbidden: "GitHub refused the ref update: it needs Contents: write on the shitratgit app, and a ruleset may restrict this namespace",
+      unprocessable: `GitHub refused to move ${name} to ${sha}`,
+    })
+  }
+  const readback = await readLockRef(octokit, ref, short)
+  if (readback === null) throw new CiReadError("GITHUB_ERROR", `GitHub accepted the move of ${name} but it no longer reads back; read it again before acting.`)
+  return { ref: name, changed: true as const, before_sha: before, sha, readback_sha: readback }
+}

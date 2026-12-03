@@ -2,7 +2,10 @@ import { Octokit } from "@octokit/rest"
 import { describe, expect, test } from "bun:test"
 import {
   ACTIONS_READ_MISSING,
+  advanceLockRef,
   CiReadError,
+  createCommitObject,
+  createLockRef,
   dispatchWorkflow,
   DispatchUnconfirmedError,
   parseDispatchInputs,
@@ -626,5 +629,114 @@ describe("workflow-state", () => {
     const gh = github({})
     await expect(setWorkflowState(gh.octokit, ref, workflow, "disable", false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
     expect(gh.requests).toEqual([])
+  })
+})
+
+describe("lock refs", () => {
+  const LOCK = "refs/drovr/deploy-lock"
+  const TREE = "f".repeat(40)
+  const A = "a".repeat(40)
+  const B = "b".repeat(40)
+  const C = "c".repeat(40)
+
+  // A ref store with GitHub's rules: create refuses an existing ref, and a non-forced update refuses unless the new sha descends from the current one.
+  const lockRepo = (start: string | null, ancestry: Record<string, string>) => {
+    let head = start
+    const descends = (sha: string, from: string) => {
+      for (let at: string | undefined = sha; at !== undefined; at = ancestry[at]) if (at === from) return true
+      return false
+    }
+    return {
+      head: () => head,
+      gh: github({
+        "GET /repos/o/r/git/ref/drovr%2Fdeploy-lock": () =>
+          head === null ? { status: 404, body: { message: "Not Found" } } : { body: { ref: LOCK, object: { sha: head, type: "commit" } } },
+        "POST /repos/o/r/git/refs": (init) => {
+          const body = JSON.parse(String(init?.body)) as { ref: string; sha: string }
+          if (head !== null) return { status: 422, body: { message: "Reference already exists" } }
+          head = body.sha
+          return { status: 201, body: { ref: body.ref, object: { sha: body.sha } } }
+        },
+        "PATCH /repos/o/r/git/refs/drovr%2Fdeploy-lock": (init) => {
+          const body = JSON.parse(String(init?.body)) as { sha: string; force: boolean }
+          if (body.force !== false) return { status: 500, body: { message: "test refuses a forced update" } }
+          if (head === null) return { status: 422, body: { message: "Reference does not exist" } }
+          if (!descends(body.sha, head)) return { status: 422, body: { message: "Update is not a fast forward" } }
+          head = body.sha
+          return { body: { ref: LOCK, object: { sha: body.sha } } }
+        },
+        "POST /repos/o/r/git/commits": (init) => {
+          const body = JSON.parse(String(init?.body)) as { tree: string; parents: string[]; message: string }
+          return { status: 201, body: { sha: C, tree: { sha: body.tree }, parents: body.parents.map((sha) => ({ sha })), message: body.message } }
+        },
+      }),
+    }
+  }
+
+  test("creates a lock ref where none exists and reads it back", async () => {
+    const repo = lockRepo(null, {})
+    expect(await createLockRef(repo.gh.octokit, ref, LOCK, A, false)).toMatchObject({ changed: true, sha: A, readback_sha: A })
+  })
+
+  test("a second create is CONFLICT and leaves the holder's ref alone", async () => {
+    const repo = lockRepo(A, {})
+    await expect(createLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(repo.head()).toBe(A)
+  })
+
+  test("two takeovers built on the same read cannot both win", async () => {
+    const repo = lockRepo(A, { [B]: A, [C]: A })
+    expect(await advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).toMatchObject({ changed: true, before_sha: A, readback_sha: B })
+    await expect(advanceLockRef(repo.gh.octokit, ref, LOCK, C, false)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(repo.head()).toBe(B)
+  })
+
+  test("advance never forces and refuses a missing ref as NOT_FOUND", async () => {
+    const repo = lockRepo(null, {})
+    await expect(advanceLockRef(repo.gh.octokit, ref, LOCK, B, false)).rejects.toMatchObject({ code: "NOT_FOUND" })
+    expect(repo.gh.requests.some((request) => request.startsWith("PATCH"))).toBe(false)
+  })
+
+  test("previews write nothing", async () => {
+    const repo = lockRepo(A, { [B]: A })
+    expect(await advanceLockRef(repo.gh.octokit, ref, LOCK, B, true)).toMatchObject({ changed: false, would_advance_to: B })
+    expect(await createLockRef(repo.gh.octokit, ref, LOCK, B, true)).toMatchObject({ changed: false, current_sha: A, would_create: null })
+    expect(await createCommitObject(repo.gh.octokit, ref, { tree: TREE, parent: A, message: "lock" }, true)).toMatchObject({ changed: false })
+    expect(repo.gh.requests.filter((request) => !request.startsWith("GET"))).toEqual([])
+    expect(repo.head()).toBe(A)
+  })
+
+  test("creates a commit object with its one parent and moves no ref", async () => {
+    const repo = lockRepo(A, {})
+    expect(await createCommitObject(repo.gh.octokit, ref, { tree: TREE, parent: A, message: "holder=x" }, false)).toMatchObject({
+      changed: true,
+      sha: C,
+      tree: TREE,
+      parents: [A],
+      message: "holder=x",
+    })
+    expect(repo.gh.requests).toEqual(["POST /repos/o/r/git/commits"])
+  })
+
+  test.each(["refs/heads/main", "refs/tags/v1", "refs/pull/1/head", "refs/HEADS/main", "heads/main", "refs/drovr", "refs/drovr/../heads/main", "refs/drovr/x.lock", "refs/drovr/.x", "refs/drovr//x"])(
+    "%p is refused before any request",
+    async (name) => {
+      const repo = lockRepo(A, { [B]: A })
+      await expect(createLockRef(repo.gh.octokit, ref, name, B, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+      await expect(advanceLockRef(repo.gh.octokit, ref, name, B, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+      expect(repo.gh.requests).toEqual([])
+    },
+  )
+
+  test.each(["main", "A".repeat(40), "a".repeat(39), ""])("%p as a sha is refused before any request", async (sha) => {
+    const repo = lockRepo(A, {})
+    await expect(createLockRef(repo.gh.octokit, ref, LOCK, sha, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    await expect(createCommitObject(repo.gh.octokit, ref, { tree: sha, parent: undefined, message: "m" }, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(repo.gh.requests).toEqual([])
+  })
+
+  test("a 403 on the write is PERMISSION_DENIED", async () => {
+    const gh = github({ "POST /repos/o/r/git/refs": forbidden, "GET /repos/o/r/git/ref/drovr%2Fdeploy-lock": { status: 404, body: { message: "Not Found" } } })
+    await expect(createLockRef(gh.octokit, ref, LOCK, A, false)).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
   })
 })
