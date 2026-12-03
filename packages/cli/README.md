@@ -307,6 +307,33 @@ Every processed run appends a JSONL record with repo, run id, workflow, head SHA
 
 The JSON envelope includes per-run results and outcome counts. A refusal or failure makes the exit code nonzero without stopping later runs. Failures name the endpoint, HTTP status and `actions: write`, without GitHub response bodies or credentials. Rate limits use the same capped Retry-After handling as `delete-branch`: one short wait through the same installation client, then `RateLimited` for the remaining runs. Tests use fake HTTP only.
 
+### Cancel one started run
+
+```sh
+bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml \
+  --allow-job queued --allow-job "CI speed" \
+  --allow-job "Read the ship-on-merge switch at this sha" --allow-job "Record original push identity" \
+  --allow-job "Page every unproven pushed SHA" \
+  example/project
+# After reviewing the preview, confirm the same inputs with --yes.
+```
+
+`cancel-run` stops one run that has already started, when the operator can name every job that may be live. Its scope is deliberately narrow: a single-file workflow (ship.yml-shaped) run by `push` or `workflow_dispatch`. A run with any other event refuses as `refused:UnsupportedEvent`, because for `pull_request` and similar events the file GitHub executed is not the one at `head_sha`. A workflow with any `uses:` job refuses as `refused:UnsupportedWorkflow`, because a reusable workflow's inner jobs are not in the graph. A workflow where two jobs share a display name, or a job's name falls under a matrix job's `name (…)` expansion, refuses as `refused:AmbiguousJobNames`. Use it for a run stuck before its mutating jobs, such as a deploy workflow waiting on a proof that can never pass. `cancel-runs` refuses started runs and stays the tool for queue clearing.
+
+It defaults to dry run; `--yes` permits the cancel and `--dry-run` always wins. `--run`, `--workflow` and at least one `--allow-job` are required, and they refuse before authentication. The run's `path` must be `.github/workflows/<workflow>`, and a completed run refuses.
+
+`--allow-job` takes a job's display name as the jobs API reports it (its `name:`), not its key in the workflow file, and matches it exactly. The command reads every job of the run's current attempt. Each job outside the list must be completed with conclusion `skipped`. Completed jobs with any other conclusion still need listing; a job outside the list that is queued, waiting, running or completed another way refuses as `refused:JobsOutsideAllowlist`, because it may be a deploy about to start, a deploy mid-apply, or a restore that still has to run. Jobs inside the list may be in any state. An allowlisted name shared by two jobs refuses as `refused:DuplicateJobName`. List the `always()` jobs you expect to run after the cancel, such as an alert, so the readback can end clean.
+
+GitHub lists a job only once it is evaluated, so a job missing from the list may be about to start. The command reads the workflow file at the run's `head_sha` and builds its `needs` graph. A workflow job that is not listed, but whose needs are all listed and completed with any conclusion, refuses as `refused:UnlistedReadyJob`. That covers a gate that finished at any time before the read, including one that was cancelled with an `always()` restore behind it. A matrix job counts as listed by its expanded `name (…)` entries. A job whose `name:` uses an expression cannot be matched, so it counts as unlisted. A workflow file that cannot be read, is not valid YAML, has no jobs, or names an unknown need refuses as `refused:WorkflowUnreadable`; it is never treated as safe.
+
+A confirmed cancel re-reads the run and its jobs immediately before `POST .../actions/runs/{id}/cancel`. It refuses as `refused:RunChanged` on a new attempt or head SHA. The allowlist and `needs` checks run again on that read, and it refuses as `refused:NothingLive` when no job is live at that read. GitHub has no conditional cancel, so a job can still start between that read and the POST.
+
+GitHub does not cancel a job whose `if` evaluates true after cancellation, which includes any `if: always()…` job, and its steps may keep running. If the stuck job is one of those, the cancel may not stop it, and the command reports `failed:ReadbackMismatch` once the jobs live at the POST are still running after the readback window. Letting the job reach its `timeout-minutes` is then the remaining path.
+
+Readback polls up to 12 times about 5 seconds apart. `cancelled` means the run completed as cancelled. `cancel-accepted` means every job that was live at the POST now reads `completed/cancelled` while allowlisted jobs guarded by `always()`, such as an alert, are still running. A job outside the list that appears after the POST and is not skipped fails as `failed:NewJobsAfterCancel`; a new job that reads cancelled counts, because it may have been stopped mid-step. The error and `new_jobs_after` name each such job; list expected `always()` followers with `--allow-job`. Anything else is `failed:ReadbackMismatch`; inspect the run instead of resending.
+
+Previews need Actions: read and cancels need Actions: write; both need Contents: read to read the workflow file. Readback reads the jobs of the attempt that was cancelled. Every invocation appends one record to the same audit log as `cancel-runs`, under the same rules, with the jobs before and after the cancel.
+
 ## Tags and releases
 
 `tag` and `release` authenticate as the App and read GitHub during preflight. Without `--yes`, they only preview repository writes. `--dry-run` and `--yes` are mutually exclusive. Both commands need repository access; writes need Contents: write permission. They return the JSON envelope and exit nonzero on refusal or read-back failure.
