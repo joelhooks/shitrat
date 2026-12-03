@@ -536,7 +536,7 @@ describe("get", () => {
     ["an empty segment", "/repos/o/r//actions"],
     ["a template brace", "/repos/o/r/actions/{id}"],
     ["a full URL", "https://api.github.com/repos/o/r"],
-    ["a colon in the query, which Octokit would rewrite", "/repos/o/r/actions/runs?created=>2026-12-01T00:00:00Z"],
+    ["a colon in the query, which Octokit would rewrite", "/repos/o/r/actions/runs?created=2026-12-01T00:00:00Z"],
   ])("refuses %s before any request", async (_name, path) => {
     const gh = github({})
     await expect(readRepoPath(gh.octokit, ref, path)).rejects.toMatchObject({ code: "INVALID_INPUT" })
@@ -609,6 +609,17 @@ describe("workflow-state", () => {
     const gh = github({})
     await expect(setWorkflowState(gh.octokit, ref, "nope.yml", "disable", false)).rejects.toMatchObject({ code: "NOT_FOUND" })
     expect(gh.requests.some((request) => request.startsWith("PUT"))).toBe(false)
+  })
+
+  test.each([
+    ["a dot repository", { owner: "o", repo: "." }],
+    ["a dot-dot repository", { owner: "o", repo: ".." }],
+    ["a dot-dot owner", { owner: "..", repo: "r" }],
+  ])("refuses %s before any request", async (_name, named) => {
+    const gh = github({})
+    await expect(setWorkflowState(gh.octokit, named, "ship.yml", "disable", false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    await expect(dispatchWorkflow(gh.octokit, named, "probe.yml", "main", {}, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
   })
 
   test.each([".github/workflows/ship.yml", ".", "..", " "])("%p instead of a file name is refused before any request", async (workflow) => {

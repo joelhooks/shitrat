@@ -111,6 +111,15 @@ describe("github repo parsing", () => {
   test("rejects loose names", () => {
     expect(() => parseRepo("migrate-egghead")).toThrow("Invalid repo")
   })
+
+  test.each(["o/.", "o/..", "./r", "../r", ".../r"])("rejects %p, whose dot segment URL normalisation would turn into another path", (value) => {
+    expect(() => parseRepo(value)).toThrow("only of dots")
+  })
+
+  test("keeps real names that contain dots", () => {
+    expect(parseRepo("o/.github").repo).toBe(".github")
+    expect(parseRepo("o/a.b").repo).toBe("a.b")
+  })
 })
 
 describe("local git push", () => {
