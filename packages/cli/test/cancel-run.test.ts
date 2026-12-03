@@ -68,11 +68,52 @@ describe("cancel-run CLI (fake HTTP)", () => {
     expect(r.posts).toEqual([])
     expect(r.envelope.error.code).toBe("RunCompleted")
   })
-  test("always() jobs still running after the cancel report cancel-accepted, not success", async () => {
-    const r = await run("always-jobs")
+  test("allowlisted always() jobs still running after the cancel report cancel-accepted, not success", async () => {
+    const r = await run("always-jobs", [...base, "--allow-job", "queue-alert", "--yes"])
     expect(r.exitCode).toBe(0)
     expect(r.posts).toEqual([CANCEL])
     expect(r.envelope.result.outcome).toBe("cancel-accepted")
+  })
+  test("an always() job outside the allowlist that appears after the cancel fails and is named", async () => {
+    for (const scenario of ["always-jobs", "always-deploy-after-cancel"]) {
+      const r = await run(scenario)
+      expect(r.exitCode).not.toBe(0)
+      expect(r.posts).toEqual([CANCEL])
+      expect(r.envelope.error.code).toBe("NewJobsAfterCancel")
+      expect(r.envelope.result.new_jobs_after.length).toBe(1)
+    }
+  })
+  test("targets still live after the readback window is a mismatch", async () => {
+    const r = await run("never-cancels")
+    expect(r.exitCode).not.toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope.error.code).toBe("ReadbackMismatch")
+  })
+  test("an allowlisted gate job that succeeds between reads refuses, since its deploy may be unlisted", async () => {
+    const r = await run("gate-succeeds-between-reads")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("RunChanged")
+    expect(r.envelope.error.message).toContain("queued (success)")
+  })
+  test("no live job at the pre-POST read refuses", async () => {
+    const r = await run("nothing-live-before-post")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("NothingLive")
+  })
+  test("allowlist names match exactly, not as substrings", async () => {
+    const r = await run("substring-name")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.message).toContain("queued-deploy")
+  })
+  test("jobs come from the run's current attempt", async () => {
+    const r = await run("attempt-two")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.message).toContain("deploying")
+  })
+  test("an allowlisted name shared by two jobs refuses", async () => {
+    const r = await run("duplicate-name")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("DuplicateJobName")
   })
   test("actions: read previews but cannot cancel", async () => {
     const preview = await run("actions-read", base)

@@ -310,18 +310,24 @@ The JSON envelope includes per-run results and outcome counts. A refusal or fail
 ### Cancel one started run
 
 ```sh
-bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml --allow-job queued --allow-job "CI speed" example/project
-# After reviewing the preview, confirm the same inputs.
-bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml --allow-job queued --allow-job "CI speed" --yes example/project
+bun run src/cli.ts cancel-run --run 47122578831 --workflow ship.yml \
+  --allow-job queued --allow-job "CI speed" \
+  --allow-job "Read the ship-on-merge switch at this sha" --allow-job "Record original push identity" \
+  example/project
+# After reviewing the preview, confirm the same inputs with --yes.
 ```
 
 `cancel-run` stops one run that has already started, when the operator can name every job that may be live. Use it for a run stuck before its mutating jobs, such as a deploy workflow waiting on a proof that can never pass. `cancel-runs` refuses started runs and stays the tool for queue clearing.
 
 It defaults to dry run; `--yes` permits the cancel and `--dry-run` always wins. `--run`, `--workflow` and at least one `--allow-job` are required, and they refuse before authentication. The run's `path` must be `.github/workflows/<workflow>`, and a completed run refuses.
 
-The command reads the run and every job of its current attempt. Each job outside `--allow-job` (matched by its display name) must be completed with conclusion `skipped`. A job outside the list that is queued, waiting, running, or completed with any other conclusion refuses as `refused:JobsOutsideAllowlist`, because it may be a deploy about to start, a deploy mid-apply, or a restore that still has to run. Jobs inside the list may be in any state.
+`--allow-job` takes a job's display name as the jobs API reports it (its `name:`), not its key in the workflow file, and matches it exactly. The command reads every job of the run's current attempt. Each job outside the list must be completed with conclusion `skipped`. Completed jobs with any other conclusion still need listing; a job outside the list that is queued, waiting, running or completed another way refuses as `refused:JobsOutsideAllowlist`, because it may be a deploy about to start, a deploy mid-apply, or a restore that still has to run. Jobs inside the list may be in any state. An allowlisted name shared by two jobs refuses as `refused:DuplicateJobName`.
 
-A confirmed cancel re-reads the run and its jobs immediately before `POST .../actions/runs/{id}/cancel`. A new attempt refuses as `refused:RunChanged`, and a new blocking job refuses as before. GitHub has no conditional cancel, so a job can still start between that read and the POST. Readback polls up to 12 times about 5 seconds apart. `cancelled` means the run completed as cancelled. `cancel-accepted` means every job that was live at the POST now reads `completed/cancelled` while the run is still running jobs guarded by `always()`, such as an alert or restore. Anything else is `failed:ReadbackMismatch`; inspect the run instead of resending.
+A confirmed cancel re-reads the run and its jobs immediately before `POST .../actions/runs/{id}/cancel`. It refuses as `refused:RunChanged` on a new attempt, or when a job that was live at the first read has completed with a conclusion other than `skipped` or `cancelled`: GitHub can take a moment to list the jobs that depend on it, so a deploy could be starting unseen. It refuses as `refused:NothingLive` when no job is live at that read, for the same reason. A new blocking job refuses as before. GitHub has no conditional cancel, so a job can still start between that read and the POST.
+
+GitHub does not cancel a job whose `if` evaluates true after cancellation, which includes any `if: always()…` job, and its steps may keep running. If the stuck job is one of those, the cancel may not stop it, and the command reports `failed:ReadbackMismatch` once the jobs live at the POST are still running after the readback window. Letting the job reach its `timeout-minutes` is then the remaining path.
+
+Readback polls up to 12 times about 5 seconds apart. `cancelled` means the run completed as cancelled. `cancel-accepted` means every job that was live at the POST now reads `completed/cancelled` while allowlisted jobs guarded by `always()`, such as an alert, are still running. A job outside the list that appears after the POST and is neither skipped nor cancelled fails as `failed:NewJobsAfterCancel`, naming it in the error and in `new_jobs_after`; list expected `always()` followers with `--allow-job`. Anything else is `failed:ReadbackMismatch`; inspect the run instead of resending.
 
 Previews need Actions: read and cancels need Actions: write. Every invocation appends one record to the same audit log as `cancel-runs`, under the same rules, with the jobs before and after the cancel.
 

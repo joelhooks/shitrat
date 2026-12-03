@@ -12,7 +12,7 @@ import { openAuditLog, PERMISSION, request, RunCancelError, sleep } from "./canc
 // A job outside the allowlist that is queued, waiting, running or finished with any other conclusion refuses: it may be
 // a deploy about to start, mid-apply, or a restore that must still run.
 const READBACK = { reads: 12, intervalMs: 5000 }
-const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged"]
+const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName"]
 
 type Job = { name: string; status: string | null; conclusion: string | null }
 type RunSnapshot = { status: string | null; conclusion: string | null; attempt: number; path: string; head_sha: string; jobs: Job[] }
@@ -34,6 +34,8 @@ const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>)
   const expected = `.github/workflows/${workflow}`
   if (run.path.split("@")[0] !== expected) fail("WorkflowMismatch", `Run belongs to ${run.path}, not ${expected}. Nothing was sent.`)
   if (run.status === "completed") fail("RunCompleted", "Run is already completed. Nothing was sent.")
+  const duplicated = [...allowed].filter((name) => run.jobs.filter((job) => job.name === name).length > 1)
+  if (duplicated.length) fail("DuplicateJobName", `Allowlisted names match more than one job: ${duplicated.join(", ")}. A name cannot tell them apart. Nothing was sent.`)
   const blocking = blockingJobs(run.jobs, allowed)
   if (blocking.length) fail("JobsOutsideAllowlist", `Jobs outside --allow-job are present and not skipped: ${blocking.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. Cancelling could kill a deploy or skip a restore. Nothing was sent.`)
 }
@@ -51,10 +53,17 @@ const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, w
     const current = await readRun(octokit, repo, runId)
     if (current.attempt !== before.attempt) fail("RunChanged", `Run moved from attempt ${before.attempt} to ${current.attempt} since the first read. Nothing was sent.`)
     admit(current, workflow, allowed)
+    // A gate job that finished since the first read can have dependents GitHub has not listed yet, such as a deploy about to start.
+    const wasLive = new Set(before.jobs.filter((job) => job.status !== "completed").map((job) => job.name))
+    const progressed = current.jobs.filter((job) => wasLive.has(job.name) && job.status === "completed" && job.conclusion !== "skipped" && job.conclusion !== "cancelled")
+    if (progressed.length) fail("RunChanged", `Jobs finished since the first read: ${progressed.map((job) => `${job.name} (${job.conclusion})`).join(", ")}. Jobs that depend on them may start but not be listed yet. Nothing was sent.`)
+    const live = current.jobs.filter((job) => job.status !== "completed")
+    if (live.length === 0) fail("NothingLive", "No job is live at the pre-cancel read, so the next job may be starting unlisted. Nothing was sent; read the run again.")
     record.cancel_attempted = true
     const root = `/repos/${repo.owner}/${repo.repo}/actions/runs/${runId}`
     await request(`POST ${root}/cancel`, () => octokit.rest.actions.cancelWorkflowRun({ owner: repo.owner, repo: repo.repo, run_id: runId }))
-    const targets = new Set(current.jobs.filter((job) => job.status !== "completed").map((job) => job.name))
+    const targets = new Set(live.map((job) => job.name))
+    const known = new Set(current.jobs.map((job) => job.name))
     let last: RunSnapshot | undefined
     try {
       for (let read = 0; read < READBACK.reads; read++) {
@@ -68,10 +77,13 @@ const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, w
     }
     record.jobs_after = last?.jobs
     record.status_after = last ? `${last.status}/${last.conclusion}` : "unread"
+    const appeared = (last?.jobs ?? []).filter((job) => !known.has(job.name) && !allowed.has(job.name) && !(job.status === "completed" && (job.conclusion === "skipped" || job.conclusion === "cancelled")))
+    record.new_jobs_after = appeared.map((job) => `${job.name} (${job.status}/${job.conclusion})`)
+    if (appeared.length) fail("NewJobsAfterCancel", `Cancel was sent, and jobs outside --allow-job appeared and were not stopped: ${appeared.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. A job guarded by always() keeps running after a cancel. Inspect the run now.`)
     if (last?.status === "completed" && last.conclusion === "cancelled") { record.outcome = "cancelled"; return record }
     const stopped = last?.jobs.filter((job) => targets.has(job.name)).every((job) => job.status === "completed" && job.conclusion === "cancelled")
     // Jobs guarded by always() can still run after a cancel; the run then completes later. The targets stopping is the cancel taking effect.
-    if (last?.status !== "completed" && stopped && targets.size > 0) { record.outcome = "cancel-accepted"; return record }
+    if (last?.status !== "completed" && stopped) { record.outcome = "cancel-accepted"; return record }
     return fail("ReadbackMismatch", `Cancel was sent but the run read back as ${record.status_after}. Inspect the run before retrying.`)
   } catch (error) {
     const typed = error instanceof RunCancelError ? error : new RunCancelError("RunCancelFailed", "Run operation failed. Inspect state before retrying.")

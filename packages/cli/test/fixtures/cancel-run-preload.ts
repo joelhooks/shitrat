@@ -24,6 +24,10 @@ if (scenario === "deploying-running") jobs.push(job("deploying", "in_progress"))
 if (scenario === "deploying-queued") jobs.push(job("deploying", "queued"))
 if (scenario === "deploying-failed") jobs.push(job("deploying", "completed", "failure"))
 if (scenario === "completed") Object.assign(run, { status: "completed", conclusion: "success" })
+if (scenario === "substring-name") jobs.push(job("queued-deploy", "in_progress"))
+if (scenario === "duplicate-name") jobs.push(job("queued", "in_progress"))
+if (scenario === "attempt-two") run.run_attempt = 2
+const attemptTwoJobs: Job[] = [...jobs, job("deploying", "in_progress")]
 let jobReads = 0
 let runReads = 0
 
@@ -44,12 +48,17 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }
   if (route.startsWith(`GET ${root}/attempts/`)) {
     jobReads++
+    if (scenario === "attempt-two" && route.endsWith("/attempts/2/jobs")) return reply({ total_count: attemptTwoJobs.length, jobs: attemptTwoJobs })
     if (scenario === "deploy-starts-between-reads" && jobReads > 1) return reply({ total_count: jobs.length + 1, jobs: [...jobs, job("deploying", "in_progress")] })
+    if (scenario === "gate-succeeds-between-reads" && jobReads > 1) return reply({ total_count: jobs.length, jobs: jobs.map((item) => item.name === "queued" ? job("queued", "completed", "success") : item) })
+    if (scenario === "nothing-live-before-post" && jobReads > 1) return reply({ total_count: jobs.length, jobs: jobs.map((item) => item.name === "queued" ? job("queued", "completed", "cancelled") : item) })
     return reply({ total_count: jobs.length, jobs })
   }
   if (route === `POST ${root}/cancel`) {
+    if (scenario === "never-cancels") return reply({}, 202)
     for (const item of jobs) if (item.status !== "completed") Object.assign(item, { status: "completed", conclusion: "cancelled" })
     if (scenario === "always-jobs") jobs.push(job("queue-alert", "in_progress"))
+    else if (scenario === "always-deploy-after-cancel") jobs.push(job("deploying", "in_progress"))
     else Object.assign(run, { status: "completed", conclusion: "cancelled" })
     return reply({}, 202)
   }
