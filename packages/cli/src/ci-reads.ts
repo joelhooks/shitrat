@@ -314,6 +314,13 @@ export const rerunWorkflowRun = async (
   return { ...base, changed: true, github_status: accepted.status, attempt_confirmed: confirmed, readback_reads: reads, after }
 }
 
+const isDotSegment = (segment: string) => /^\.+$/.test(segment)
+
+const requireRealRepo = (ref: RepoRef) => {
+  if (isDotSegment(ref.owner) || isDotSegment(ref.repo))
+    throw new CiReadError("INVALID_INPUT", `${ref.owner}/${ref.repo} is not a repository: an owner or repo made only of dots is never a GitHub name.`)
+}
+
 export const parseDispatchInputs = (pairs: readonly string[]): Record<string, string> => {
   const inputs: Record<string, string> = {}
   for (const pair of pairs) {
@@ -338,6 +345,7 @@ export const dispatchWorkflow = async (
   if (workflow.trim() === "" || workflow.includes("/")) {
     throw new CiReadError("INVALID_INPUT", `${JSON.stringify(workflow)} is not a workflow file name or id; pass e.g. ci.yml.`)
   }
+  requireRealRepo(ref)
   if (gitRef.trim() === "") throw new CiReadError("INVALID_INPUT", "--ref must name a branch or tag.")
   const repo = `${ref.owner}/${ref.repo}`
   const meaning: Meaning = {
@@ -403,7 +411,6 @@ export class DispatchUnconfirmedError extends CiReadError {
 
 const repoPathPattern = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[A-Za-z0-9_.\-/%]*)?(\?[A-Za-z0-9_.\-=&%,+]*)?$/
 
-const isDotSegment = (segment: string) => /^\.+$/.test(segment)
 
 // A read-only GET scoped to one repository: callers that need a field no command prints read it here instead of reaching for a personal token.
 export const readRepoPath = async (octokit: GitHubOctokit, ref: RepoRef, path: string) => {
@@ -433,6 +440,7 @@ const wantedState = (action: WorkflowSwitch) => (action === "enable" ? "active" 
 export const setWorkflowState = async (octokit: GitHubOctokit, ref: RepoRef, workflow: string, action: WorkflowSwitch, dryRun: boolean) => {
   if (workflow.trim() === "" || workflow.includes("/") || isDotSegment(workflow))
     throw new CiReadError("INVALID_INPUT", `Pass the workflow file name (e.g. ship.yml) or numeric id, not a path: ${workflow}.`)
+  requireRealRepo(ref)
   const repo = `${ref.owner}/${ref.repo}`
   const meaning: Meaning = {
     notFound: `Workflow ${workflow} does not exist in ${repo}.`,
