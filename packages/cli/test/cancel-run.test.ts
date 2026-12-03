@@ -115,6 +115,20 @@ describe("cancel-run CLI (fake HTTP)", () => {
     expect(r.posts).toEqual([])
     expect(r.envelope.error.code).toBe("WorkflowUnreadable")
   })
+  for (const [scenario, code] of [["workflow-uses", "UnsupportedWorkflow"], ["event-pull-request", "UnsupportedEvent"], ["names-duplicate", "AmbiguousJobNames"], ["names-matrix-prefix", "AmbiguousJobNames"]] as const) test(`out-of-scope runs refuse (${scenario})`, async () => {
+    for (const args of [base, [...base, "--yes"]]) {
+      const r = await run(scenario, args)
+      expect(r.exitCode).not.toBe(0)
+      expect(r.posts).toEqual([])
+      expect(r.envelope.error.code).toBe(code)
+      expect(r.log[0].outcome).toBe(`refused:${code}`)
+    }
+  })
+  test("a workflow_dispatch run is in scope", async () => {
+    const r = await run("event-dispatch")
+    expect(r.exitCode).toBe(0)
+    expect(r.envelope.result.outcome).toBe("cancelled")
+  })
   test("a token without contents: read refuses before reading", async () => {
     const r = await run("no-contents")
     expect(r.posts).toEqual([])

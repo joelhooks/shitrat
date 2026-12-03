@@ -12,7 +12,14 @@ mock.module("node:child_process", () => ({ spawn: refuseSpawn, spawnSync: refuse
 const realSetTimeout = globalThis.setTimeout
 globalThis.setTimeout = ((handler: () => void, _ms?: number, ...args: unknown[]) => realSetTimeout(handler, 0, ...args)) as typeof setTimeout
 
-const workflow = scenario === "workflow-garbage" ? "jobs: [not, a, map" : scenario === "workflow-unknown-need" ? "jobs:\n  a:\n    needs: ghost\n" : `name: ship
+const special: Record<string, string> = {
+  "workflow-garbage": "jobs: [not, a, map",
+  "workflow-unknown-need": "jobs:\n  a:\n    needs: ghost\n",
+  "workflow-uses": "jobs:\n  queued:\n    runs-on: x\n  release:\n    needs: queued\n    uses: ./.github/workflows/release.yml\n",
+  "names-duplicate": "jobs:\n  queued:\n    runs-on: x\n  deploy-staging:\n    name: Deploy\n  deploy-prod:\n    name: Deploy\n",
+  "names-matrix-prefix": "jobs:\n  queued:\n    runs-on: x\n  test:\n    strategy:\n      matrix:\n        part: [a]\n  smoke:\n    name: test (smoke)\n",
+}
+const workflow = special[scenario] ?? `name: ship
 on: push
 jobs:
   switch:
@@ -37,7 +44,7 @@ jobs:
 
 type Job = { name: string; status: string; conclusion: string | null }
 const job = (name: string, status: string, conclusion: string | null = null): Job => ({ name, status, conclusion })
-const run = { id: 500, status: "in_progress", conclusion: null as string | null, run_attempt: 1, path: scenario === "other-workflow" ? ".github/workflows/ci.yml" : ".github/workflows/ship.yml", head_sha: "c".repeat(40) }
+const run = { id: 500, status: "in_progress", conclusion: null as string | null, event: scenario === "event-pull-request" ? "pull_request" : scenario === "event-dispatch" ? "workflow_dispatch" : "push", run_attempt: 1, path: scenario === "other-workflow" ? ".github/workflows/ci.yml" : ".github/workflows/ship.yml", head_sha: "c".repeat(40) }
 const jobs: Job[] = [
   job("switch", "completed", "success"),
   job("dispatch", "completed", "skipped"),

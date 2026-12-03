@@ -12,11 +12,13 @@ import { openAuditLog, PERMISSION, request, RunCancelError, sleep } from "./canc
 // A job outside the allowlist that is queued, waiting, running or finished with any other conclusion refuses: it may be
 // a deploy about to start, mid-apply, or a restore that must still run.
 const READBACK = { reads: 12, intervalMs: 5000 }
-const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName", "UnlistedReadyJob", "WorkflowUnreadable"]
+const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName", "UnlistedReadyJob", "WorkflowUnreadable", "UnsupportedWorkflow", "UnsupportedEvent", "AmbiguousJobNames"]
+// Scope: single-file workflows run by push or workflow_dispatch, where head_sha is the file GitHub executed. Anything else refuses.
+const EVENTS = ["push", "workflow_dispatch"]
 const CONTENTS = "repository contents: read"
 
 type Job = { name: string; status: string | null; conclusion: string | null }
-type RunSnapshot = { status: string | null; conclusion: string | null; attempt: number; path: string; head_sha: string; jobs: Job[] }
+type RunSnapshot = { status: string | null; conclusion: string | null; event: string; attempt: number; path: string; head_sha: string; jobs: Job[] }
 const fail = (code: string, message: string): never => { throw new RunCancelError(code, message) }
 
 const readRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, pinned?: number): Promise<RunSnapshot> => {
@@ -25,7 +27,7 @@ const readRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, pin
   const attempt = pinned ?? run.run_attempt ?? 1
   const jobs = await request(`GET ${root}/attempts/${attempt}/jobs`, () => octokit.paginate(octokit.rest.actions.listJobsForWorkflowRunAttempt,
     { owner: repo.owner, repo: repo.repo, run_id: runId, attempt_number: attempt, per_page: 100 }))
-  return { status: run.status, conclusion: run.conclusion, attempt, path: run.path, head_sha: run.head_sha, jobs: jobs.map((job) => ({ name: job.name, status: job.status, conclusion: job.conclusion })) }
+  return { status: run.status, conclusion: run.conclusion, event: run.event, attempt, path: run.path, head_sha: run.head_sha, jobs: jobs.map((job) => ({ name: job.name, status: job.status, conclusion: job.conclusion })) }
 }
 
 export const blockingJobs = (jobs: Job[], allowed: ReadonlySet<string>) =>
@@ -33,7 +35,7 @@ export const blockingJobs = (jobs: Job[], allowed: ReadonlySet<string>) =>
 
 // The workflow's job graph at the run's head_sha. GitHub lists a job only once it is evaluated, so a job whose needs have all
 // completed but which is not listed yet may be a deploy about to start. Anything unreadable refuses; it is never treated as safe.
-type GraphJob = { key: string; display: string | undefined; matrix: boolean; call: boolean; needs: string[] }
+type GraphJob = { key: string; display: string | undefined; matrix: boolean; needs: string[] }
 const unreadable = (detail: string): never => fail("WorkflowUnreadable", `Workflow file at the run's head_sha ${detail}. Cannot tell which jobs may start next. Nothing was sent.`)
 
 export const parseWorkflowGraph = (text: string): GraphJob[] => {
@@ -44,17 +46,21 @@ export const parseWorkflowGraph = (text: string): GraphJob[] => {
   const graph = Object.entries(jobs as Record<string, unknown>).map(([key, value]): GraphJob => {
     if (value === null || typeof value !== "object") return unreadable(`has a malformed job ${key}`)
     const job = value as { name?: unknown; needs?: unknown; strategy?: unknown; uses?: unknown }
+    if (job.uses !== undefined) fail("UnsupportedWorkflow", `Job ${key} calls a reusable workflow, whose inner jobs this command cannot see. Only single-file workflows are supported. Nothing was sent.`)
     const needs = job.needs === undefined ? [] : typeof job.needs === "string" ? [job.needs] : Array.isArray(job.needs) && job.needs.every((need) => typeof need === "string") ? job.needs as string[] : unreadable(`has malformed needs on job ${key}`)
     const name = job.name === undefined ? key : typeof job.name === "string" ? job.name : unreadable(`has a malformed name on job ${key}`)
-    return { key, display: name.includes("${{") ? undefined : name, matrix: job.strategy !== undefined, call: typeof job.uses === "string", needs }
+    return { key, display: name.includes("${{") ? undefined : name, matrix: job.strategy !== undefined, needs }
   })
   const keys = new Set(graph.map((job) => job.key))
   for (const job of graph) for (const need of job.needs) if (!keys.has(need)) unreadable(`names an unknown need ${need} on job ${job.key}`)
+  const names = graph.flatMap((job) => job.display === undefined ? [] : [job.display])
+  const collisions = graph.flatMap((job) => job.display === undefined ? [] : names.filter((name, index) => (name === job.display && names.indexOf(name) !== index) || (job.matrix && name.startsWith(`${job.display} (`))))
+  if (collisions.length) fail("AmbiguousJobNames", `Workflow jobs share a display name or collide with a matrix job's expanded names: ${[...new Set(collisions)].join(", ")}. A listed name could belong to either job. Nothing was sent.`)
   return graph
 }
 
 const listedFor = (job: GraphJob, jobs: Job[]) => job.display === undefined ? undefined : jobs.filter((listed) => listed.name === job.display
-  || (job.matrix && listed.name.startsWith(`${job.display} (`)) || (job.call && listed.name.startsWith(`${job.display} / `)))
+  || (job.matrix && listed.name.startsWith(`${job.display} (`)))
 
 export const unlistedReadyJobs = (graph: GraphJob[], jobs: Job[]) => {
   const byKey = new Map(graph.map((job) => [job.key, job]))
@@ -79,6 +85,7 @@ const readWorkflow = async (octokit: GitHubOctokit, repo: RepoRef, file: string,
 const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>, graph?: GraphJob[]) => {
   const expected = `.github/workflows/${workflow}`
   if (run.path.split("@")[0] !== expected) fail("WorkflowMismatch", `Run belongs to ${run.path}, not ${expected}. Nothing was sent.`)
+  if (!EVENTS.includes(run.event)) fail("UnsupportedEvent", `Run was triggered by ${run.event}. Only ${EVENTS.join(" and ")} runs are supported, where head_sha is the workflow file GitHub executed. Nothing was sent.`)
   if (run.status === "completed") fail("RunCompleted", "Run is already completed. Nothing was sent.")
   const duplicated = [...allowed].filter((name) => run.jobs.filter((job) => job.name === name).length > 1)
   if (duplicated.length) fail("DuplicateJobName", `Allowlisted names match more than one job: ${duplicated.join(", ")}. A name cannot tell them apart. Nothing was sent.`)
