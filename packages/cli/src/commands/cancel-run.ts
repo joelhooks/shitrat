@@ -12,16 +12,17 @@ import { openAuditLog, PERMISSION, request, RunCancelError, sleep } from "./canc
 // A job outside the allowlist that is queued, waiting, running or finished with any other conclusion refuses: it may be
 // a deploy about to start, mid-apply, or a restore that must still run.
 const READBACK = { reads: 12, intervalMs: 5000 }
-const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName"]
+const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName", "UnlistedReadyJob", "WorkflowUnreadable"]
+const CONTENTS = "repository contents: read"
 
 type Job = { name: string; status: string | null; conclusion: string | null }
 type RunSnapshot = { status: string | null; conclusion: string | null; attempt: number; path: string; head_sha: string; jobs: Job[] }
 const fail = (code: string, message: string): never => { throw new RunCancelError(code, message) }
 
-const readRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number): Promise<RunSnapshot> => {
+const readRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, pinned?: number): Promise<RunSnapshot> => {
   const root = `/repos/${repo.owner}/${repo.repo}/actions/runs/${runId}`
   const run = (await request(`GET ${root}`, () => octokit.rest.actions.getWorkflowRun({ owner: repo.owner, repo: repo.repo, run_id: runId }))).data
-  const attempt = run.run_attempt ?? 1
+  const attempt = pinned ?? run.run_attempt ?? 1
   const jobs = await request(`GET ${root}/attempts/${attempt}/jobs`, () => octokit.paginate(octokit.rest.actions.listJobsForWorkflowRunAttempt,
     { owner: repo.owner, repo: repo.repo, run_id: runId, attempt_number: attempt, per_page: 100 }))
   return { status: run.status, conclusion: run.conclusion, attempt, path: run.path, head_sha: run.head_sha, jobs: jobs.map((job) => ({ name: job.name, status: job.status, conclusion: job.conclusion })) }
@@ -30,7 +31,52 @@ const readRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number): Pr
 export const blockingJobs = (jobs: Job[], allowed: ReadonlySet<string>) =>
   jobs.filter((job) => !allowed.has(job.name) && !(job.status === "completed" && job.conclusion === "skipped"))
 
-const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>) => {
+// The workflow's job graph at the run's head_sha. GitHub lists a job only once it is evaluated, so a job whose needs have all
+// completed but which is not listed yet may be a deploy about to start. Anything unreadable refuses; it is never treated as safe.
+type GraphJob = { key: string; display: string | undefined; matrix: boolean; call: boolean; needs: string[] }
+const unreadable = (detail: string): never => fail("WorkflowUnreadable", `Workflow file at the run's head_sha ${detail}. Cannot tell which jobs may start next. Nothing was sent.`)
+
+export const parseWorkflowGraph = (text: string): GraphJob[] => {
+  let parsed: unknown
+  try { parsed = Bun.YAML.parse(text) } catch { return unreadable("is not valid YAML") }
+  const jobs = parsed !== null && typeof parsed === "object" ? (parsed as { jobs?: unknown }).jobs : undefined
+  if (jobs === null || typeof jobs !== "object" || Array.isArray(jobs) || Object.keys(jobs).length === 0) return unreadable("has no jobs map")
+  const graph = Object.entries(jobs as Record<string, unknown>).map(([key, value]): GraphJob => {
+    if (value === null || typeof value !== "object") return unreadable(`has a malformed job ${key}`)
+    const job = value as { name?: unknown; needs?: unknown; strategy?: unknown; uses?: unknown }
+    const needs = job.needs === undefined ? [] : typeof job.needs === "string" ? [job.needs] : Array.isArray(job.needs) && job.needs.every((need) => typeof need === "string") ? job.needs as string[] : unreadable(`has malformed needs on job ${key}`)
+    const name = job.name === undefined ? key : typeof job.name === "string" ? job.name : unreadable(`has a malformed name on job ${key}`)
+    return { key, display: name.includes("${{") ? undefined : name, matrix: job.strategy !== undefined, call: typeof job.uses === "string", needs }
+  })
+  const keys = new Set(graph.map((job) => job.key))
+  for (const job of graph) for (const need of job.needs) if (!keys.has(need)) unreadable(`names an unknown need ${need} on job ${job.key}`)
+  return graph
+}
+
+const listedFor = (job: GraphJob, jobs: Job[]) => job.display === undefined ? undefined : jobs.filter((listed) => listed.name === job.display
+  || (job.matrix && listed.name.startsWith(`${job.display} (`)) || (job.call && listed.name.startsWith(`${job.display} / `)))
+
+export const unlistedReadyJobs = (graph: GraphJob[], jobs: Job[]) => {
+  const byKey = new Map(graph.map((job) => [job.key, job]))
+  const complete = (key: string) => {
+    const listed = listedFor(byKey.get(key)!, jobs)
+    return listed !== undefined && listed.length > 0 && listed.every((job) => job.status === "completed")
+  }
+  return graph.filter((job) => !(listedFor(job, jobs)?.length) && job.needs.every(complete)).map((job) => job.display ?? job.key)
+}
+
+const readWorkflow = async (octokit: GitHubOctokit, repo: RepoRef, file: string, ref: string) => {
+  let data: unknown
+  try { data = (await request(`GET /repos/${repo.owner}/${repo.repo}/contents/${file}`, () => octokit.rest.repos.getContent({ owner: repo.owner, repo: repo.repo, path: file, ref }))).data } catch (error) {
+    if (error instanceof RunCancelError && error.code === "RateLimited") throw error
+    return unreadable(`could not be read (needs ${CONTENTS})`)
+  }
+  const content = data !== null && typeof data === "object" && !Array.isArray(data) ? data as { type?: unknown; encoding?: unknown; content?: unknown } : undefined
+  if (content?.type !== "file" || content.encoding !== "base64" || typeof content.content !== "string") return unreadable("is not a readable file")
+  return parseWorkflowGraph(Buffer.from(content.content, "base64").toString("utf8"))
+}
+
+const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>, graph?: GraphJob[]) => {
   const expected = `.github/workflows/${workflow}`
   if (run.path.split("@")[0] !== expected) fail("WorkflowMismatch", `Run belongs to ${run.path}, not ${expected}. Nothing was sent.`)
   if (run.status === "completed") fail("RunCompleted", "Run is already completed. Nothing was sent.")
@@ -38,25 +84,26 @@ const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>)
   if (duplicated.length) fail("DuplicateJobName", `Allowlisted names match more than one job: ${duplicated.join(", ")}. A name cannot tell them apart. Nothing was sent.`)
   const blocking = blockingJobs(run.jobs, allowed)
   if (blocking.length) fail("JobsOutsideAllowlist", `Jobs outside --allow-job are present and not skipped: ${blocking.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. Cancelling could kill a deploy or skip a restore. Nothing was sent.`)
+  const ready = graph ? unlistedReadyJobs(graph, run.jobs) : []
+  if (ready.length) fail("UnlistedReadyJob", `Jobs whose needs have all completed are not listed yet: ${ready.join(", ")}. One may be starting now. Nothing was sent; read the run again.`)
 }
 
-const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, workflow: string, allowed: ReadonlySet<string>, yes: boolean, logPath: string, actions: string | undefined) => {
+const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, workflow: string, allowed: ReadonlySet<string>, yes: boolean, logPath: string, actions: string | undefined, contents: string | undefined) => {
   const log = await openAuditLog(logPath)
   const record: Record<string, unknown> = { repo: repo.fullName, run_id: runId, workflow, allow_jobs: [...allowed], outcome: "failed:RunCancelFailed", timestamp: new Date().toISOString(), cli_version: packageInfo.version, cancel_attempted: false }
   try {
     if (actions !== "write" && (yes || actions !== "read")) fail("PermissionDenied", `Installation token lacks ${PERMISSION}. Nothing was read or cancelled.`)
+    if (contents !== "read" && contents !== "write") fail("PermissionDenied", `Installation token lacks ${CONTENTS}, needed to read the run's workflow file. Nothing was read or cancelled.`)
     const before = await readRun(octokit, repo, runId)
     Object.assign(record, { head_sha: before.head_sha, attempt: before.attempt, status_before: before.status, jobs_before: before.jobs })
     admit(before, workflow, allowed)
+    const graph = await readWorkflow(octokit, repo, `.github/workflows/${workflow}`, before.head_sha)
+    admit(before, workflow, allowed, graph)
     if (!yes) { record.outcome = "would-cancel"; return record }
     // GitHub has no conditional cancel. Re-read run and jobs immediately before the POST; a new attempt or a new blocking job refuses.
     const current = await readRun(octokit, repo, runId)
-    if (current.attempt !== before.attempt) fail("RunChanged", `Run moved from attempt ${before.attempt} to ${current.attempt} since the first read. Nothing was sent.`)
-    admit(current, workflow, allowed)
-    // A gate job that finished since the first read can have dependents GitHub has not listed yet, such as a deploy about to start.
-    const wasLive = new Set(before.jobs.filter((job) => job.status !== "completed").map((job) => job.name))
-    const progressed = current.jobs.filter((job) => wasLive.has(job.name) && job.status === "completed" && job.conclusion !== "skipped" && job.conclusion !== "cancelled")
-    if (progressed.length) fail("RunChanged", `Jobs finished since the first read: ${progressed.map((job) => `${job.name} (${job.conclusion})`).join(", ")}. Jobs that depend on them may start but not be listed yet. Nothing was sent.`)
+    if (current.attempt !== before.attempt || current.head_sha !== before.head_sha) fail("RunChanged", `Run changed since the first read (attempt ${before.attempt} to ${current.attempt}, head ${before.head_sha} to ${current.head_sha}). Nothing was sent.`)
+    admit(current, workflow, allowed, graph)
     const live = current.jobs.filter((job) => job.status !== "completed")
     if (live.length === 0) fail("NothingLive", "No job is live at the pre-cancel read, so the next job may be starting unlisted. Nothing was sent; read the run again.")
     record.cancel_attempted = true
@@ -68,7 +115,7 @@ const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, w
     try {
       for (let read = 0; read < READBACK.reads; read++) {
         if (read > 0) await sleep(READBACK.intervalMs)
-        last = await readRun(octokit, repo, runId)
+        last = await readRun(octokit, repo, runId, current.attempt)
         if (last.status === "completed") break
       }
     } catch (error) {
@@ -77,9 +124,9 @@ const cancelRun = async (octokit: GitHubOctokit, repo: RepoRef, runId: number, w
     }
     record.jobs_after = last?.jobs
     record.status_after = last ? `${last.status}/${last.conclusion}` : "unread"
-    const appeared = (last?.jobs ?? []).filter((job) => !known.has(job.name) && !allowed.has(job.name) && !(job.status === "completed" && (job.conclusion === "skipped" || job.conclusion === "cancelled")))
+    const appeared = (last?.jobs ?? []).filter((job) => !known.has(job.name) && !allowed.has(job.name) && !(job.status === "completed" && job.conclusion === "skipped"))
     record.new_jobs_after = appeared.map((job) => `${job.name} (${job.status}/${job.conclusion})`)
-    if (appeared.length) fail("NewJobsAfterCancel", `Cancel was sent, and jobs outside --allow-job appeared and were not stopped: ${appeared.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. A job guarded by always() keeps running after a cancel. Inspect the run now.`)
+    if (appeared.length) fail("NewJobsAfterCancel", `Cancel was sent, and jobs outside --allow-job appeared and were not stopped: ${appeared.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. A job guarded by always() keeps running after a cancel, and a cancelled one may have been stopped mid-step. Inspect the run now.`)
     if (last?.status === "completed" && last.conclusion === "cancelled") { record.outcome = "cancelled"; return record }
     const stopped = last?.jobs.filter((job) => targets.has(job.name)).every((job) => job.status === "completed" && job.conclusion === "cancelled")
     // Jobs guarded by always() can still run after a cancel; the run then completes later. The targets stopping is the cancel taking effect.
@@ -118,7 +165,7 @@ export const cancelRunCmd = Command.make("cancel-run", {
   if (isCellPlaceholder(token.token)) return yield* Effect.fail(new GitHubCellError("unsupported", "cancel-run is unsupported in cell mode because permission metadata is unavailable. Explicitly select the direct route to check Actions permissions."))
   const logPath = Option.getOrElse(log, () => path.join(homedir(), ".local/state/shitrat/run-cancels.jsonl"))
   const record = yield* Effect.tryPromise({
-    try: () => cancelRun(octokit, repoRef, runId, file, allowed, confirmed, logPath, token.permissions.actions),
+    try: () => cancelRun(octokit, repoRef, runId, file, allowed, confirmed, logPath, token.permissions.actions, token.permissions.contents),
     catch: (error) => error instanceof RunCancelError ? error : new RunCancelError("AuditLogFailed", "Audit log could not be opened or appended. Stop and inspect run state and log permissions before retrying."),
   })
   const result = { ...record, dry_run: !confirmed, github_write: record.cancel_attempted === true, actor: "shitratgit[bot]", installation_id: token.installationId, log: logPath }

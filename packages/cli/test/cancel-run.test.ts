@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } })
-const base = ["--run", "500", "--workflow", "ship.yml", "--allow-job", "switch", "--allow-job", "queued"]
+const base = ["--run", "500", "--workflow", "ship.yml", "--allow-job", "switch", "--allow-job", "queued", "--allow-job", "ci", "--allow-job", "lint (a)"]
 const run = async (scenario = "default", args = [...base, "--yes"]) => {
   const home = await mkdtemp(path.join(tmpdir(), "shitrat-cancel-run-test-"))
   try {
@@ -75,7 +75,7 @@ describe("cancel-run CLI (fake HTTP)", () => {
     expect(r.envelope.result.outcome).toBe("cancel-accepted")
   })
   test("an always() job outside the allowlist that appears after the cancel fails and is named", async () => {
-    for (const scenario of ["always-jobs", "always-deploy-after-cancel"]) {
+    for (const scenario of ["always-jobs", "always-deploy-after-cancel", "deploy-killed-after-cancel"]) {
       const r = await run(scenario)
       expect(r.exitCode).not.toBe(0)
       expect(r.posts).toEqual([CANCEL])
@@ -92,8 +92,47 @@ describe("cancel-run CLI (fake HTTP)", () => {
   test("an allowlisted gate job that succeeds between reads refuses, since its deploy may be unlisted", async () => {
     const r = await run("gate-succeeds-between-reads")
     expect(r.posts).toEqual([])
-    expect(r.envelope.error.code).toBe("RunChanged")
-    expect(r.envelope.error.message).toContain("queued (success)")
+    expect(r.envelope.error.code).toBe("UnlistedReadyJob")
+    expect(r.envelope.error.message).toContain("deploying")
+  })
+  for (const scenario of ["gate-done-sibling-live", "gate-cancelled-sibling-live"]) test(`a gate that finished before the first read refuses while an allowlisted sibling is live (${scenario})`, async () => {
+    for (const args of [base, [...base, "--yes"]]) {
+      const r = await run(scenario, args)
+      expect(r.exitCode).not.toBe(0)
+      expect(r.posts).toEqual([])
+      expect(r.envelope.error.code).toBe("UnlistedReadyJob")
+      expect(r.envelope.error.message).toContain("deploying")
+    }
+  })
+  test("a matrix job counts as listed by its expanded names, and refuses while unlisted", async () => {
+    const r = await run("matrix-unlisted")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("UnlistedReadyJob")
+    expect(r.envelope.error.message).toContain("lint")
+  })
+  for (const scenario of ["workflow-404", "workflow-garbage", "workflow-unknown-need"]) test(`an unreadable workflow refuses, never counts as safe (${scenario})`, async () => {
+    const r = await run(scenario)
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("WorkflowUnreadable")
+  })
+  test("a token without contents: read refuses before reading", async () => {
+    const r = await run("no-contents")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("PermissionDenied")
+    expect(r.envelope.error.message).toContain("contents: read")
+  })
+  test("a blocking job on the second page of jobs refuses", async () => {
+    const r = await run("two-pages")
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("JobsOutsideAllowlist")
+    expect(r.envelope.error.message).toContain("deploying")
+  })
+  test("a new job that reads cancelled after the POST fails and is named", async () => {
+    const r = await run("deploy-killed-after-cancel")
+    expect(r.exitCode).not.toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope.error.code).toBe("NewJobsAfterCancel")
+    expect(r.envelope.result.new_jobs_after).toEqual(["deploying (completed/cancelled)"])
   })
   test("no live job at the pre-POST read refuses", async () => {
     const r = await run("nothing-live-before-post")
