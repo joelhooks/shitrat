@@ -12,7 +12,7 @@ import { openAuditLog, PERMISSION, request, RunCancelError, sleep } from "./canc
 // A job outside the allowlist that is queued, waiting, running or finished with any other conclusion refuses: it may be
 // a deploy about to start, mid-apply, or a restore that must still run.
 const READBACK = { reads: 12, intervalMs: 5000 }
-const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName", "UnlistedReadyJob", "WorkflowUnreadable", "UnsupportedWorkflow", "UnsupportedEvent", "AmbiguousJobNames"]
+const REFUSALS = ["WorkflowMismatch", "RunCompleted", "JobsOutsideAllowlist", "RunChanged", "NothingLive", "DuplicateJobName", "UnlistedReadyJob", "WorkflowUnreadable", "UnsupportedWorkflow", "UnsupportedEvent", "AmbiguousJobNames", "UncountableMatrix"]
 // Scope: single-file workflows run by push or workflow_dispatch, where head_sha is the file GitHub executed. Anything else refuses.
 const EVENTS = ["push", "workflow_dispatch"]
 const CONTENTS = "repository contents: read"
@@ -35,7 +35,16 @@ export const blockingJobs = (jobs: Job[], allowed: ReadonlySet<string>) =>
 
 // The workflow's job graph at the run's head_sha. GitHub lists a job only once it is evaluated, so a job whose needs have all
 // completed but which is not listed yet may be a deploy about to start. Anything unreadable refuses; it is never treated as safe.
-type GraphJob = { key: string; display: string | undefined; matrix: boolean; needs: string[] }
+type GraphJob = { key: string; display: string | undefined; matrix: boolean; legs: number | undefined; needs: string[] }
+// GitHub names each leg `name (values)`. Legs are countable only for a plain map of literal lists; include, exclude or an
+// expression leaves the count unknown, and an unknown count is never treated as fully listed.
+export const matrixLegs = (strategy: unknown): number | undefined => {
+  const matrix = strategy !== null && typeof strategy === "object" ? (strategy as { matrix?: unknown }).matrix : undefined
+  if (matrix === null || typeof matrix !== "object" || Array.isArray(matrix)) return undefined
+  const axes = Object.entries(matrix as Record<string, unknown>)
+  if (axes.length === 0 || axes.some(([axis, values]) => axis === "include" || axis === "exclude" || !Array.isArray(values) || values.length === 0 || values.some((value) => typeof value === "string" && value.includes("${{")))) return undefined
+  return axes.reduce((product, [, values]) => product * (values as unknown[]).length, 1)
+}
 const unreadable = (detail: string): never => fail("WorkflowUnreadable", `Workflow file at the run's head_sha ${detail}. Cannot tell which jobs may start next. Nothing was sent.`)
 
 export const parseWorkflowGraph = (text: string): GraphJob[] => {
@@ -49,7 +58,7 @@ export const parseWorkflowGraph = (text: string): GraphJob[] => {
     if (job.uses !== undefined) fail("UnsupportedWorkflow", `Job ${key} calls a reusable workflow, whose inner jobs this command cannot see. Only single-file workflows are supported. Nothing was sent.`)
     const needs = job.needs === undefined ? [] : typeof job.needs === "string" ? [job.needs] : Array.isArray(job.needs) && job.needs.every((need) => typeof need === "string") ? job.needs as string[] : unreadable(`has malformed needs on job ${key}`)
     const name = job.name === undefined ? key : typeof job.name === "string" ? job.name : unreadable(`has a malformed name on job ${key}`)
-    return { key, display: name.includes("${{") ? undefined : name, matrix: job.strategy !== undefined, needs }
+    return { key, display: name.includes("${{") ? undefined : name, matrix: job.strategy !== undefined, legs: job.strategy === undefined ? 1 : matrixLegs(job.strategy), needs }
   })
   const keys = new Set(graph.map((job) => job.key))
   for (const job of graph) for (const need of job.needs) if (!keys.has(need)) unreadable(`names an unknown need ${need} on job ${job.key}`)
@@ -64,11 +73,12 @@ const listedFor = (job: GraphJob, jobs: Job[]) => job.display === undefined ? un
 
 export const unlistedReadyJobs = (graph: GraphJob[], jobs: Job[]) => {
   const byKey = new Map(graph.map((job) => [job.key, job]))
-  const complete = (key: string) => {
-    const listed = listedFor(byKey.get(key)!, jobs)
-    return listed !== undefined && listed.length > 0 && listed.every((job) => job.status === "completed")
+  const fullyListed = (job: GraphJob) => {
+    const listed = listedFor(job, jobs)
+    return listed !== undefined && listed.length > 0 && (!job.matrix || job.legs === undefined || listed.length >= job.legs) ? listed : undefined
   }
-  return graph.filter((job) => !(listedFor(job, jobs)?.length) && job.needs.every(complete)).map((job) => job.display ?? job.key)
+  const complete = (key: string) => fullyListed(byKey.get(key)!)?.every((job) => job.status === "completed") ?? false
+  return graph.filter((job) => !fullyListed(job) && job.needs.every(complete)).map((job) => job.display ?? job.key)
 }
 
 const readWorkflow = async (octokit: GitHubOctokit, repo: RepoRef, file: string, ref: string) => {
@@ -84,13 +94,16 @@ const readWorkflow = async (octokit: GitHubOctokit, repo: RepoRef, file: string,
 
 const admit = (run: RunSnapshot, workflow: string, allowed: ReadonlySet<string>, graph?: GraphJob[]) => {
   const expected = `.github/workflows/${workflow}`
-  if (run.path.split("@")[0] !== expected) fail("WorkflowMismatch", `Run belongs to ${run.path}, not ${expected}. Nothing was sent.`)
+  if (run.path.includes("@")) fail("UnsupportedWorkflow", `Run path ${run.path} names a ref, so it came from a reusable or cross-ref call. Only single-file workflows run by push or workflow_dispatch are supported. Nothing was sent.`)
+  if (run.path !== expected) fail("WorkflowMismatch", `Run belongs to ${run.path}, not ${expected}. Nothing was sent.`)
   if (!EVENTS.includes(run.event)) fail("UnsupportedEvent", `Run was triggered by ${run.event}. Only ${EVENTS.join(" and ")} runs are supported, where head_sha is the workflow file GitHub executed. Nothing was sent.`)
   if (run.status === "completed") fail("RunCompleted", "Run is already completed. Nothing was sent.")
   const duplicated = [...allowed].filter((name) => run.jobs.filter((job) => job.name === name).length > 1)
   if (duplicated.length) fail("DuplicateJobName", `Allowlisted names match more than one job: ${duplicated.join(", ")}. A name cannot tell them apart. Nothing was sent.`)
   const blocking = blockingJobs(run.jobs, allowed)
   if (blocking.length) fail("JobsOutsideAllowlist", `Jobs outside --allow-job are present and not skipped: ${blocking.map((job) => `${job.name} (${job.status}/${job.conclusion})`).join(", ")}. Cancelling could kill a deploy or skip a restore. Nothing was sent.`)
+  const uncountable = graph ? [...allowed].filter((name) => graph.some((job) => job.matrix && job.legs === undefined && job.display !== undefined && name.startsWith(`${job.display} (`))) : []
+  if (uncountable.length) fail("UncountableMatrix", `Allowlisted names may be legs of a matrix whose leg count is unknown (include, exclude or an expression): ${uncountable.join(", ")}. An unlisted leg could be starting. Nothing was sent.`)
   const ready = graph ? unlistedReadyJobs(graph, run.jobs) : []
   if (ready.length) fail("UnlistedReadyJob", `Jobs whose needs have all completed are not listed yet: ${ready.join(", ")}. One may be starting now. Nothing was sent; read the run again.`)
 }
