@@ -110,6 +110,44 @@ describe("cancel-run CLI (fake HTTP)", () => {
     expect(r.envelope.error.code).toBe("UnlistedReadyJob")
     expect(r.envelope.error.message).toContain("lint")
   })
+  test("a matrix job with a leg still unlisted refuses even when its listed leg is allowlisted", async () => {
+    for (const args of [[...base, "--allow-job", "deploy (staging)"], [...base, "--allow-job", "deploy (staging)", "--yes"]]) {
+      const r = await run("matrix-one-leg-listed", args)
+      expect(r.exitCode).not.toBe(0)
+      expect(r.posts).toEqual([])
+      expect(r.envelope.error.code).toBe("UnlistedReadyJob")
+      expect(r.envelope.error.message).toContain("deploy")
+    }
+  })
+  test("a matrix job with every leg listed and allowlisted can cancel", async () => {
+    const r = await run("matrix-all-legs-listed", [...base, "--allow-job", "deploy (staging)", "--allow-job", "deploy (prod)", "--yes"])
+    expect(r.exitCode).toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope.result.outcome).toBe("cancelled")
+  })
+  test("an allowlisted leg of a matrix whose legs cannot be counted refuses", async () => {
+    const r = await run("matrix-uncountable", [...base, "--allow-job", "deploy (staging)", "--yes"])
+    expect(r.exitCode).not.toBe(0)
+    expect(r.posts).toEqual([])
+    expect(r.envelope.error.code).toBe("UncountableMatrix")
+    expect(r.envelope.error.message).toContain("deploy (staging)")
+  })
+  test("a run path naming a ref refuses as out of scope", async () => {
+    for (const args of [base, [...base, "--yes"]]) {
+      const r = await run("path-at-ref", args)
+      expect(r.posts).toEqual([])
+      expect(r.envelope.error.code).toBe("UnsupportedWorkflow")
+      expect(r.envelope.error.message).toContain("@refs/heads/other")
+    }
+  })
+  test("readback stays on the cancelled attempt when a rerun starts a new one", async () => {
+    const r = await run("rerun-during-readback")
+    expect(r.exitCode).toBe(0)
+    expect(r.posts).toEqual([CANCEL])
+    expect(r.envelope.result.outcome).toBe("cancel-accepted")
+    expect(r.envelope.result.jobs_after.map((job: { name: string }) => job.name)).not.toContain("deploying")
+    expect(r.envelope.result.jobs_after.find((job: { name: string }) => job.name === "queued")).toMatchObject({ status: "completed", conclusion: "cancelled" })
+  })
   for (const scenario of ["workflow-404", "workflow-garbage", "workflow-unknown-need"]) test(`an unreadable workflow refuses, never counts as safe (${scenario})`, async () => {
     const r = await run(scenario)
     expect(r.posts).toEqual([])
