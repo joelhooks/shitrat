@@ -32,8 +32,23 @@ import {
 } from "../public-push-guard.js"
 import { attestPushedSha, withAttest } from "../attest.js"
 import { GitHubCellError, isCellPlaceholder } from "../github-cell.js"
-import { CiReadError, isFailingRun, readChecks, readJobLog, readPullRequestStatus, rerunWorkflowRun } from "../ci-reads.js"
+import { gitEnvironment } from "../child-environment.js"
+import { UntrustedSecretsExecutableError } from "../executable-trust.js"
+import {
+  CiReadError,
+  dispatchWorkflow,
+  DispatchUnconfirmedError,
+  readRepoPath,
+  setWorkflowState,
+  isFailingRun,
+  parseDispatchInputs,
+  readChecks,
+  readJobLog,
+  readPullRequestStatus,
+  rerunWorkflowRun,
+} from "../ci-reads.js"
 import { labelIssue, setCommitStatus } from "../labels-statuses.js"
+import { createIssue, editIssue, issuePinRequest, setIssuePinned } from "../github-issues.js"
 import { createAnnotatedTag, createGitHubRelease, GitHubReleaseError } from "../github-releases.js"
 import { convertPullRequestToDraft, enqueuePullRequest, isMergeQueueRequired, readyPullRequest } from "../merge-queue.js"
 import { errorMessage, failure, json, success, type NextAction } from "../response.js"
@@ -264,6 +279,10 @@ const printFailure = (
     if (cause instanceof GitHubCellError) {
       const envelope = failure(command, cause.message, cause.code, fix, nextActions)
       yield* Console.log(json({ ...envelope, error: { ...envelope.error, reason: cause.reason } }))
+      return
+    }
+    if (cause instanceof UntrustedSecretsExecutableError) {
+      yield* Console.log(json(failure(command, cause.message, cause.code, "Install secrets in an absolute PATH directory; fix executable and ancestor ownership and permissions.", nextActions)))
       return
     }
     seen.add(cause)
@@ -626,7 +645,7 @@ const runGitDetailed = async (
 ): Promise<{ readonly stdout: string; readonly stderr: string }> => {
   const proc = Bun.spawn(["git", ...args], {
     cwd: options.cwd,
-    env: { ...process.env, ...options.env },
+    env: gitEnvironment(options.env),
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -1732,6 +1751,84 @@ export const rerunCmd = Command.make(
     ),
 ).pipe(Command.withDescription("Rerun a GitHub Actions workflow run, or only its failed jobs, as ShitRat"))
 
+export const dispatchCmd = Command.make(
+  "dispatch",
+  {
+    repo: repoArg,
+    workflow: Args.text({ name: "workflow" }).pipe(Args.withDescription("Workflow file name (e.g. ci.yml) or numeric id")),
+    ref: Options.text("ref").pipe(Options.withDescription("Branch or tag to run the workflow on")),
+    input: Options.text("input").pipe(Options.withDescription("Workflow input as key=value; repeat for more"), Options.repeated),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Start the run; every accepted dispatch starts a new run")),
+  },
+  ({ repo, workflow, ref, input, dryRun, yes }) =>
+    Effect.gen(function* () {
+      if (dryRun && yes) return yield* Effect.fail(new CiReadError("INVALID_INPUT", "Use either --dry-run or --yes, not both."))
+      const inputs = yield* Effect.try({ try: () => parseDispatchInputs(input), catch: toError })
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => dispatchWorkflow(octokit, { owner: repoRef.owner, repo: repoRef.repo }, workflow, ref, inputs, !yes),
+        catch: toError,
+      })
+      const inputFlags = Object.keys(inputs).map((key) => ` --input ${key}=<value>`).join("")
+      const params = { repo: { value: repoRef.fullName, required: true }, workflow: { value: workflow, required: true }, ref: { value: ref, required: true } }
+      yield* printSuccess(
+        `dispatch ${repoRef.fullName} ${workflow}`,
+        {
+          repo: repoRef.fullName,
+          ...result,
+          dry_run: !yes,
+          github_write: result.changed,
+          ...(yes ? { actor: "shitratgit[bot]", installation_id: token.installationId } : {}),
+        },
+        !result.changed
+          ? [{ command: `dispatch <repo> <workflow> --ref <ref>${inputFlags} --yes`, description: "Start one run as ShitRat after approving this preview", params }]
+          : result.run === null
+            ? [
+                {
+                  command: "checks <repo> <sha>",
+                  description:
+                    result.run_id === null
+                      ? "GitHub accepted the dispatch without a run id; find the new run on the ref's commit and do not dispatch again"
+                      : `GitHub accepted the dispatch as run ${result.run_id} but the readback failed; read it on the ref's commit and do not dispatch again`,
+                  params: { repo: { value: repoRef.fullName, required: true }, sha: { value: result.ref_sha, required: true } },
+                },
+              ]
+            : [
+                {
+                  command: "checks <repo> <sha>",
+                  description: "Watch the run's checks on its head sha, then read failing jobs with run-log",
+                  params: { repo: { value: repoRef.fullName, required: true }, sha: { value: result.run.head_sha, required: true } },
+                },
+              ],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        error instanceof DispatchUnconfirmedError
+          ? printFailure(
+              `dispatch ${repo} ${workflow}`,
+              error,
+              error.code,
+              "Do not dispatch again yet: a run may exist. List the workflow's runs on the ref, and dispatch again only if none started after this attempt.",
+              [
+                {
+                  command: "checks <repo> <sha>",
+                  description: "Look for a run of this workflow on the ref's commit before any retry",
+                  params: { repo: { value: repo, required: true }, sha: { value: error.target.ref_sha, required: true } },
+                },
+              ],
+            )
+          : printCiFailure(
+          `dispatch ${repo} ${workflow}`,
+          error,
+          "DISPATCH_FAILED",
+          "Verify the workflow file exists on the ref with a workflow_dispatch trigger, inputs match its declared inputs, and the shitratgit app has Actions: write.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Start a workflow_dispatch run as ShitRat; preview by default, --yes to start one run"))
+
 export const editPrCmd = Command.make(
   "edit-pr",
   {
@@ -1788,6 +1885,178 @@ export const editPrCmd = Command.make(
         "Verify Pull requests: write permission, that the pull request exists, and that at least one supported field is provided."),
     )),
 ).pipe(Command.withDescription("Edit a pull request's title, body, base, or state as ShitRat"))
+
+const issueTitleOption = Options.text("title").pipe(Options.withDescription("Issue title"))
+const issueAssigneeOption = Options.text("assignee").pipe(
+  Options.repeated,
+  Options.withDescription("GitHub login; repeat for each assignee"),
+)
+const issueDryRunOption = Options.boolean("dry-run").pipe(
+  Options.withDescription("Preview the request without contacting GitHub"),
+)
+
+const githubLogin = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u
+
+const validateIssueAssignees = (assignees: readonly string[]) => Effect.try({
+  try: () => {
+    const seen = new Set<string>()
+    for (const login of assignees) {
+      // The length check is in the pattern; reject a trailing newline explicitly
+      // because JavaScript's $ can also match before a final line terminator.
+      if (githubLogin.exec(login)?.[0] !== login) throw new Error("Each --assignee must be a valid GitHub login.")
+      const key = login.toLowerCase()
+      if (seen.has(key)) throw new Error("Do not repeat an --assignee login (case-insensitive).")
+      seen.add(key)
+    }
+  },
+  catch: toError,
+})
+
+const readIssueBody = (body: Option.Option<string>, bodyFile: Option.Option<string>) => Effect.tryPromise({
+  try: async () => {
+    if (Option.isSome(body)) {
+      if (Option.isSome(bodyFile)) throw new Error("Use either --body or --body-file, not both.")
+      return body.value
+    }
+    return Option.isSome(bodyFile) ? await Bun.file(bodyFile.value).text() : undefined
+  },
+  catch: toError,
+})
+
+const parseIssueRepo = (repo: string, number?: number) => Effect.try({
+  try: () => {
+    if (number !== undefined && (!Number.isSafeInteger(number) || number <= 0 || number > 2_147_483_647)) {
+      throw new Error("Issue number must be a positive 32-bit integer.")
+    }
+    return parseRepo(repo)
+  },
+  catch: toError,
+})
+
+const runIssueWrite = (
+  command: string,
+  repo: ReturnType<typeof parseRepo>,
+  write: (octokit: GitHubOctokit) => Promise<{ number: number; url: string; github_write?: boolean }>,
+) => Effect.gen(function* () {
+  const { octokit, token } = yield* createRepoOctokit(repo)
+  const result = yield* Effect.tryPromise({
+    try: () => write(octokit),
+    catch: (error) => {
+      const message = errorMessage(error)
+      return token.token && message.includes(token.token)
+        ? new Error(message.replaceAll(token.token, "[REDACTED]"))
+        : toError(error)
+    },
+  })
+  yield* printSuccess(command, {
+    repo: repo.fullName,
+    dry_run: false,
+    github_write: true,
+    ...result,
+    actor: "shitratgit[bot]",
+    installation_id: token.installationId,
+  }, [{
+    command: "comment <repo> <number> --body-file <path>",
+    description: "Post a comment on the issue as ShitRat",
+    params: { repo: { value: repo.fullName }, number: { value: result.number }, path: { required: true } },
+  }])
+})
+
+const printIssueFailure = (command: string, error: unknown, code: string) =>
+  printFailure(command, error, code,
+    "Check the arguments, repository access, and Issues: write permission. If a write may have landed, check the issue before retrying.")
+
+export const createIssueCmd = Command.make(
+  "create-issue",
+  {
+    repo: repoArg,
+    title: issueTitleOption,
+    body: bodyOption,
+    bodyFile: bodyFileOption,
+    assignees: issueAssigneeOption,
+    labels: Options.text("label").pipe(Options.repeated, Options.withDescription("Label name; repeat for each label")),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, title, body, bodyFile, assignees, labels, dryRun }) => {
+    const command = `create-issue ${repo}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo)
+      if (!title.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
+      yield* validateIssueAssignees(assignees)
+      const bodyText = yield* readIssueBody(body, bodyFile)
+      const request = {
+        owner: repoRef.owner,
+        repo: repoRef.repo,
+        title,
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+        ...(assignees.length ? { assignees } : {}),
+        ...(labels.length ? { labels } : {}),
+      }
+      if (dryRun) return yield* printSuccess(command, { repo: repoRef.fullName, dry_run: true, request, github_write: false })
+      yield* runIssueWrite(command, repoRef, (octokit) => createIssue(octokit.rest.issues, request))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "CREATE_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Create a GitHub issue as ShitRat"))
+
+export const editIssueCmd = Command.make(
+  "edit-issue",
+  {
+    repo: repoArg,
+    number: issueNumberArg,
+    title: issueTitleOption.pipe(Options.optional),
+    body: bodyOption,
+    bodyFile: bodyFileOption,
+    assignees: issueAssigneeOption,
+    state: Options.choice("state", ["open", "closed"] as const).pipe(Options.optional),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, number, title, body, bodyFile, assignees, state, dryRun }) => {
+    const command = `edit-issue ${repo} ${number}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo, number)
+      const titleText = optionToUndefined(title)
+      if (titleText !== undefined && !titleText.trim()) return yield* Effect.fail(new Error("--title must not be blank."))
+      yield* validateIssueAssignees(assignees)
+      const bodyText = yield* readIssueBody(body, bodyFile)
+      const issueState = optionToUndefined(state)
+      const changed = {
+        ...(titleText !== undefined ? { title: titleText } : {}),
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+        ...(assignees.length ? { assignees } : {}),
+        ...(issueState !== undefined ? { state: issueState } : {}),
+      }
+      if (!Object.keys(changed).length) return yield* Effect.fail(new Error("Provide at least one of --title, --body/--body-file, --assignee, or --state."))
+      const request = { owner: repoRef.owner, repo: repoRef.repo, issue_number: number, ...changed }
+      if (dryRun) return yield* printSuccess(command, { repo: repoRef.fullName, number, dry_run: true, request, github_write: false })
+      yield* runIssueWrite(command, repoRef, (octokit) => editIssue(octokit.rest.issues, request))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "EDIT_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Edit a GitHub issue's title, body, assignees, or state as ShitRat"))
+
+export const pinIssueCmd = Command.make(
+  "pin-issue",
+  {
+    repo: repoArg,
+    number: issueNumberArg,
+    unpin: Options.boolean("unpin").pipe(Options.withDescription("Unpin the issue instead")),
+    dryRun: issueDryRunOption,
+  },
+  ({ repo, number, unpin, dryRun }) => {
+    const command = `pin-issue ${repo} ${number}${unpin ? " --unpin" : ""}`
+    return Effect.gen(function* () {
+      const repoRef = yield* parseIssueRepo(repo, number)
+      const ref = { owner: repoRef.owner, repo: repoRef.repo, issue_number: number }
+      if (dryRun) return yield* printSuccess(command, {
+        repo: repoRef.fullName,
+        number,
+        dry_run: true,
+        request: issuePinRequest(ref, unpin),
+        github_write: false,
+      })
+      yield* runIssueWrite(command, repoRef, (octokit) => setIssuePinned(octokit.graphql, ref, unpin))
+    }).pipe(Effect.catchAll((error) => printIssueFailure(command, error, "PIN_ISSUE_FAILED")))
+  },
+).pipe(Command.withDescription("Pin or unpin a GitHub issue as ShitRat"))
 
 export const commitFileCmd = Command.make(
   "commit-file",
@@ -2220,8 +2489,18 @@ export const pushCmd = Command.make(
         try: () => fetchPushRefs(repository, token.token),
         catch: (error) => (error instanceof Error ? error : new Error(String(error))),
       })
+      // Unknown visibility is treated as public: a needless scan costs a moment, a leak is permanent.
+      const repoInfo = yield* Effect.tryPromise(() =>
+        octokit.rest.repos.get({ owner: repoRef.owner, repo: repoRef.repo }),
+      ).pipe(
+        Effect.map((r) => ({
+          visibility: r.data.visibility ?? (r.data.private ? "private" : "public"),
+          defaultBranch: r.data.default_branch as string | undefined,
+        })),
+        Effect.orElseSucceed(() => ({ visibility: "unknown", defaultBranch: undefined as string | undefined })),
+      )
       const plan = yield* Effect.tryPromise({
-        try: () => resolvePushPlan(repository, allowAnyAuthor),
+        try: () => resolvePushPlan(repository, allowAnyAuthor, repoInfo.defaultBranch),
         catch: (error) => (error instanceof Error ? error : new Error(String(error))),
       })
       const statusAction: NextAction = {
@@ -2246,16 +2525,6 @@ export const pushCmd = Command.make(
         return
       }
 
-      // Unknown visibility is treated as public: a needless scan costs a moment, a leak is permanent.
-      const repoInfo = yield* Effect.tryPromise(() =>
-        octokit.rest.repos.get({ owner: repoRef.owner, repo: repoRef.repo }),
-      ).pipe(
-        Effect.map((r) => ({
-          visibility: r.data.visibility ?? (r.data.private ? "private" : "public"),
-          defaultBranch: r.data.default_branch as string | undefined,
-        })),
-        Effect.orElseSucceed(() => ({ visibility: "unknown", defaultBranch: undefined as string | undefined })),
-      )
       const visibility = repoInfo.visibility
       const guard = yield* Effect.tryPromise({
         try: async () => {
@@ -2518,3 +2787,72 @@ export const reviewCmd = Command.make(
       ),
     ),
 ).pipe(Command.withDescription("Create a pull request review as ShitRat"))
+
+export const getCmd = Command.make(
+  "get",
+  {
+    repo: repoArg,
+    path: Args.text({ name: "path" }).pipe(Args.withDescription("REST path under /repos/<owner>/<repo>, with an optional query string")),
+  },
+  ({ repo, path }) =>
+    Effect.gen(function* () {
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => readRepoPath(octokit, { owner: repoRef.owner, repo: repoRef.repo }, path),
+        catch: toError,
+      })
+      yield* printSuccess(`get ${repoRef.fullName} ${path}`, { repo: repoRef.fullName, ...result })
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(
+          `get ${repo} ${path}`,
+          error,
+          "GET_FAILED",
+          error instanceof CiReadError && error.code === "PERMISSION_DENIED"
+            ? "The shitratgit app lacks the permission this path needs; ask the app owner. Do not fall back to a personal token."
+            : "Check the path against GitHub's REST docs; get reads only paths under the named repository.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Read one GitHub REST path under a repository as ShitRat; GET only"))
+
+export const workflowStateCmd = Command.make(
+  "workflow-state",
+  {
+    repo: repoArg,
+    workflow: Args.text({ name: "workflow" }).pipe(Args.withDescription("Workflow file name (e.g. ship.yml) or numeric id")),
+    action: Args.choice([["enable", "enable"], ["disable", "disable"]] as const, { name: "action" }).pipe(Args.withDescription("enable or disable")),
+    dryRun: Options.boolean("dry-run").pipe(Options.withDescription("Preview only (the default)")),
+    yes: Options.boolean("yes").pipe(Options.withDescription("Change the workflow's state")),
+  },
+  ({ repo, workflow, action, dryRun, yes }) =>
+    Effect.gen(function* () {
+      if (dryRun && yes) return yield* Effect.fail(new CiReadError("INVALID_INPUT", "Use either --dry-run or --yes, not both."))
+      const repoRef = yield* Effect.try({ try: () => parseRepo(repo), catch: toError })
+      const { octokit, token } = yield* createRepoOctokit(repoRef)
+      const result = yield* Effect.tryPromise({
+        try: () => setWorkflowState(octokit, { owner: repoRef.owner, repo: repoRef.repo }, workflow, action, !yes),
+        catch: toError,
+      })
+      const params = { repo: { value: repoRef.fullName, required: true }, workflow: { value: workflow, required: true } }
+      yield* printSuccess(
+        `workflow-state ${repoRef.fullName} ${workflow} ${action}`,
+        { repo: repoRef.fullName, installation_id: token.installationId, ...result, dry_run: !yes, github_write: result.changed },
+        "would_set" in result
+          ? [{ command: `workflow-state <repo> <workflow> ${action} --yes`, description: `Set ${result.path} to ${result.would_set}`, params }]
+          : [],
+      )
+    }).pipe(
+      Effect.catchAll((error) =>
+        printCiFailure(
+          `workflow-state ${repo} ${workflow} ${action}`,
+          error,
+          "WORKFLOW_STATE_FAILED",
+          error instanceof CiReadError && error.code === "PERMISSION_DENIED"
+            ? "Grant the shitratgit GitHub App Actions: write. Do not fall back to a personal token."
+            : "Verify the workflow file exists and read its state again before retrying.",
+        ),
+      ),
+    ),
+).pipe(Command.withDescription("Enable or disable a GitHub Actions workflow as ShitRat; preview by default, --yes to change"))

@@ -1,6 +1,18 @@
 import { Octokit } from "@octokit/rest"
 import { describe, expect, test } from "bun:test"
-import { ACTIONS_READ_MISSING, CiReadError, readChecks, readJobLog, readPullRequestStatus, rerunWorkflowRun } from "../src/ci-reads.js"
+import {
+  ACTIONS_READ_MISSING,
+  CiReadError,
+  dispatchWorkflow,
+  DispatchUnconfirmedError,
+  parseDispatchInputs,
+  readChecks,
+  readJobLog,
+  readPullRequestStatus,
+  readRepoPath,
+  rerunWorkflowRun,
+  setWorkflowState,
+} from "../src/ci-reads.js"
 
 const ref = { owner: "o", repo: "r" }
 const SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -9,14 +21,14 @@ const API = "https://api.github.com"
 type Reply = { status?: number; body?: unknown; text?: string; headers?: Record<string, string> }
 
 // A GitHub stand-in at the fetch boundary: routes match method, path and the query octokit sends.
-const github = (routes: Record<string, Reply | (() => Reply)>) => {
+const github = (routes: Record<string, Reply | ((init?: RequestInit) => Reply)>) => {
   const requests: string[] = []
   const fetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url)
     const key = `${init?.method ?? "GET"} ${url.pathname}${url.search}`
     requests.push(key)
     const route = routes[key]
-    const reply = (typeof route === "function" ? route() : route) ?? { status: 404, body: { message: "Not Found" } }
+    const reply = (typeof route === "function" ? route(init) : route) ?? { status: 404, body: { message: "Not Found" } }
     const headers = { "x-ratelimit-remaining": "4999", ...reply.headers }
     const response =
       reply.text !== undefined
@@ -507,6 +519,236 @@ describe("rerun", () => {
   test("refuses a non-positive run id before calling GitHub", async () => {
     const gh = github({})
     await expect(rerunWorkflowRun(gh.octokit, ref, 0, "all", false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
+  })
+})
+
+const probeWorkflow = (state = "active") => ({ id: 77, name: "Probe", path: ".github/workflows/probe.yml", state })
+
+// A dispatchable repo: the workflow and main's commit read back; `dispatch` answers the POST and records its body.
+const dispatchable = (dispatch: Reply | (() => Reply), state = "active", runRead: Reply = { body: workflowRun({ id: 91, name: "Probe", status: "queued", conclusion: null }) }) => {
+  const bodies: unknown[] = []
+  const gh = github({
+    "GET /repos/o/r/actions/workflows/probe.yml": { body: probeWorkflow(state) },
+    "GET /repos/o/r/commits/main": { body: { sha: SHA } },
+    "GET /repos/o/r/commits/nope": { status: 422, body: { message: "No commit found for SHA: nope" } },
+    "POST /repos/o/r/actions/workflows/77/dispatches": (init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      return typeof dispatch === "function" ? dispatch() : dispatch
+    },
+    "GET /repos/o/r/actions/runs/91": runRead,
+  })
+  return { ...gh, bodies }
+}
+
+describe("dispatch", () => {
+  test("the preview reads the workflow and the ref's commit and posts nothing", async () => {
+    const gh = dispatchable({ status: 204 })
+    const result = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, true)
+    expect(gh.requests).toEqual(["GET /repos/o/r/actions/workflows/probe.yml", "GET /repos/o/r/commits/main"])
+    expect(result).toMatchObject({ changed: false, workflow_id: 77, path: ".github/workflows/probe.yml", ref: "main", ref_sha: SHA, run: null })
+  })
+
+  test("--yes posts one dispatch on the ref and reads back the run GitHub returns", async () => {
+    const gh = dispatchable({ status: 200, body: { workflow_run_id: 91, run_url: `${API}/repos/o/r/actions/runs/91` } })
+    const result = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", { mode: "check" }, false)
+    expect(gh.bodies).toEqual([{ ref: "main", inputs: { mode: "check" }, return_run_details: true }])
+    expect(gh.requests.filter((request) => request.startsWith("POST"))).toEqual(["POST /repos/o/r/actions/workflows/77/dispatches"])
+    expect(result).toMatchObject({ changed: true, github_status: 200, run: { run_id: 91, status: "queued", head_sha: SHA } })
+  })
+
+  test("an accepted dispatch without run details reports no run instead of guessing one", async () => {
+    const gh = dispatchable({ status: 204 })
+    const result = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false)
+    expect(result).toMatchObject({ changed: true, github_status: 204, run: null })
+    expect(gh.requests).not.toContain("GET /repos/o/r/actions/runs/91")
+  })
+
+  test("a workflow without a workflow_dispatch trigger is a typed INVALID_INPUT", async () => {
+    const gh = dispatchable({ status: 422, body: { message: "Workflow does not have 'workflow_dispatch' trigger" } })
+    const error = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: "INVALID_INPUT", status: 422 })
+    expect((error as Error).message).toContain("workflow_dispatch")
+  })
+
+  test("a missing Actions: write is a typed PERMISSION_DENIED", async () => {
+    const gh = dispatchable(forbidden)
+    await expect(dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false)).rejects.toMatchObject({ code: "PERMISSION_DENIED", status: 403 })
+  })
+
+  test("a disabled workflow is refused before posting", async () => {
+    const gh = dispatchable({ status: 204 }, "disabled_manually")
+    await expect(dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(gh.bodies).toEqual([])
+  })
+
+  test("an unknown ref, which GitHub answers with 422, is a typed NOT_FOUND naming the ref and nothing is posted", async () => {
+    const gh = dispatchable({ status: 204 })
+    const error = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "nope", {}, false).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: "NOT_FOUND", status: 422 })
+    expect((error as Error).message).toContain("Ref nope")
+    expect(gh.bodies).toEqual([])
+  })
+
+  test("a failed readback after an accepted dispatch still reports the run id and never throws", async () => {
+    const gh = dispatchable({ status: 200, body: { workflow_run_id: 91 } }, "active", { status: 404, body: { message: "Not Found" } })
+    const result = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false)
+    expect(result).toMatchObject({ changed: true, run_id: 91, run: null })
+    expect(result.changed && result.readback_error).toBeTruthy()
+    expect(gh.bodies).toHaveLength(1)
+  })
+
+  test.each([
+    ["a 502", (): Reply => ({ status: 502, body: { message: "Bad Gateway" } })],
+    [
+      "a dropped connection",
+      (): Reply => {
+        throw new TypeError("socket hang up")
+      },
+    ],
+  ])("%s after the POST is DISPATCH_UNCONFIRMED, says a run may exist, and posts once", async (_name, reply) => {
+    const gh = dispatchable(reply)
+    const error = await dispatchWorkflow(gh.octokit, ref, "probe.yml", "main", {}, false).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DispatchUnconfirmedError)
+    expect(error).toMatchObject({ code: "DISPATCH_UNCONFIRMED", target: { ref_sha: SHA, changed: "unknown" } })
+    expect((error as Error).message).toContain("may have started a run")
+    expect(gh.bodies).toHaveLength(1)
+  })
+
+  test.each([
+    ["a path instead of a file name", ".github/workflows/probe.yml", "main"],
+    ["an empty ref", "probe.yml", " "],
+  ])("refuses %s before calling GitHub", async (_name, workflow, gitRef) => {
+    const gh = dispatchable({ status: 204 })
+    await expect(dispatchWorkflow(gh.octokit, ref, workflow, gitRef, {}, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
+  })
+
+  test("inputs parse as key=value, keeping later = signs in the value", () => {
+    expect(parseDispatchInputs(["mode=check", "expr=a=b", "empty="])).toEqual({ mode: "check", expr: "a=b", empty: "" })
+  })
+
+  test.each([["no =", ["mode"]], ["an empty key", ["=x"]], ["a repeated key", ["a=1", "a=2"]]])("refuses inputs with %s", (_name, pairs) => {
+    expect(() => parseDispatchInputs(pairs)).toThrow(CiReadError)
+  })
+})
+
+describe("get", () => {
+  test("reads one path under the named repository and returns GitHub's body and status", async () => {
+    const gh = github({ "GET /repos/o/r/actions/workflows/ship.yml/runs?status=queued": { body: { total_count: 0, workflow_runs: [] } } })
+    const result = await readRepoPath(gh.octokit, ref, "/repos/o/r/actions/workflows/ship.yml/runs?status=queued")
+    expect(result).toEqual({ path: "/repos/o/r/actions/workflows/ship.yml/runs?status=queued", github_status: 200, data: { total_count: 0, workflow_runs: [] } })
+  })
+
+  test("a missing path is NOT_FOUND, so a caller can tell absence from failure", async () => {
+    const gh = github({})
+    await expect(readRepoPath(gh.octokit, ref, "/repos/o/r/contents/.github/ship/cd-enabled?ref=main")).rejects.toMatchObject({ code: "NOT_FOUND", status: 404 })
+  })
+
+  test("a 403 is PERMISSION_DENIED, never an empty answer", async () => {
+    const gh = github({ "GET /repos/o/r/actions/variables/DROVR_CD": { status: 403, body: { message: "Resource not accessible by integration" } } })
+    await expect(readRepoPath(gh.octokit, ref, "/repos/o/r/actions/variables/DROVR_CD")).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+  })
+
+  test.each([
+    ["another repository", "/repos/o/other/actions/runs"],
+    ["another owner", "/repos/x/r/actions/runs"],
+    ["a path outside /repos", "/user/installations"],
+    ["a parent segment", "/repos/o/r/../other/actions"],
+    ["an encoded parent segment", "/repos/o/r/%2e%2e/other"],
+    ["an encoded slash", "/repos/o/r/contents%2f..%2fx"],
+    ["an empty segment", "/repos/o/r//actions"],
+    ["a template brace", "/repos/o/r/actions/{id}"],
+    ["a full URL", "https://api.github.com/repos/o/r"],
+    ["a colon in the query, which Octokit would rewrite", "/repos/o/r/actions/runs?created=2026-12-01T00:00:00Z"],
+  ])("refuses %s before any request", async (_name, path) => {
+    const gh = github({})
+    await expect(readRepoPath(gh.octokit, ref, path)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
+  })
+
+  test.each([
+    ["a dot repository, which normalises to the owner's other repositories", { owner: "o", repo: "." }, "/repos/o/./actions/runs"],
+    ["a dot-dot repository, which normalises to another owner", { owner: "o", repo: ".." }, "/repos/o/../x/actions/runs"],
+    ["a dot owner", { owner: ".", repo: "r" }, "/repos/./r/actions/runs"],
+    ["a dot-dot owner", { owner: "..", repo: "r" }, "/repos/../r/actions/runs"],
+  ])("refuses %s even when it names itself", async (_name, named, path) => {
+    const gh = github({})
+    await expect(readRepoPath(gh.octokit, named, path)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
+  })
+})
+
+describe("workflow-state", () => {
+  const shipWorkflow = (state: string) => ({ id: 55, name: "Ship", path: ".github/workflows/ship.yml", state })
+  const switchable = (states: string[], write: Reply = { status: 204 }) => {
+    const reads = [...states]
+    return github({
+      "GET /repos/o/r/actions/workflows/ship.yml": () => ({ body: shipWorkflow(reads.shift() ?? "unknown") }),
+      "GET /repos/o/r/actions/workflows/55": () => ({ body: shipWorkflow(reads.shift() ?? "unknown") }),
+      "PUT /repos/o/r/actions/workflows/55/disable": write,
+      "PUT /repos/o/r/actions/workflows/55/enable": write,
+    })
+  }
+
+  test("previews by default: reads the state and writes nothing", async () => {
+    const gh = switchable(["active"])
+    expect(await setWorkflowState(gh.octokit, ref, "ship.yml", "disable", true)).toMatchObject({ changed: false, state: "active", would_set: "disabled_manually" })
+    expect(gh.requests).toEqual(["GET /repos/o/r/actions/workflows/ship.yml"])
+  })
+
+  test("disables once and reports GitHub's read-back state", async () => {
+    const gh = switchable(["active", "disabled_manually"])
+    expect(await setWorkflowState(gh.octokit, ref, "ship.yml", "disable", false)).toMatchObject({ changed: true, state_before: "active", state: "disabled_manually" })
+    expect(gh.requests.filter((request) => request.startsWith("PUT"))).toEqual(["PUT /repos/o/r/actions/workflows/55/disable"])
+  })
+
+  test("enables a disabled workflow and reads it back active", async () => {
+    const gh = switchable(["disabled_manually", "active"])
+    expect(await setWorkflowState(gh.octokit, ref, "ship.yml", "enable", false)).toMatchObject({ changed: true, state: "active" })
+    expect(gh.requests.filter((request) => request.startsWith("PUT"))).toEqual(["PUT /repos/o/r/actions/workflows/55/enable"])
+  })
+
+  test.each([
+    ["disable", "disabled_manually"],
+    ["disable", "disabled_inactivity"],
+    ["enable", "active"],
+  ] as const)("%s on a workflow already %s writes nothing", async (action, state) => {
+    const gh = switchable([state])
+    expect(await setWorkflowState(gh.octokit, ref, "ship.yml", action, false)).toMatchObject({ changed: false, state })
+    expect(gh.requests.some((request) => request.startsWith("PUT"))).toBe(false)
+  })
+
+  test("a write GitHub accepts but does not show is a failure, not a success", async () => {
+    const gh = switchable(["active", "active"])
+    await expect(setWorkflowState(gh.octokit, ref, "ship.yml", "disable", false)).rejects.toMatchObject({ code: "GITHUB_ERROR" })
+  })
+
+  test("a 403 on the write is PERMISSION_DENIED", async () => {
+    const gh = switchable(["active"], { status: 403, body: { message: "Resource not accessible by integration" } })
+    await expect(setWorkflowState(gh.octokit, ref, "ship.yml", "disable", false)).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+  })
+
+  test("an unknown workflow is NOT_FOUND and nothing is written", async () => {
+    const gh = github({})
+    await expect(setWorkflowState(gh.octokit, ref, "nope.yml", "disable", false)).rejects.toMatchObject({ code: "NOT_FOUND" })
+    expect(gh.requests.some((request) => request.startsWith("PUT"))).toBe(false)
+  })
+
+  test.each([
+    ["a dot repository", { owner: "o", repo: "." }],
+    ["a dot-dot repository", { owner: "o", repo: ".." }],
+    ["a dot-dot owner", { owner: "..", repo: "r" }],
+  ])("refuses %s before any request", async (_name, named) => {
+    const gh = github({})
+    await expect(setWorkflowState(gh.octokit, named, "ship.yml", "disable", false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    await expect(dispatchWorkflow(gh.octokit, named, "probe.yml", "main", {}, false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
+    expect(gh.requests).toEqual([])
+  })
+
+  test.each([".github/workflows/ship.yml", ".", "..", " "])("%p instead of a file name is refused before any request", async (workflow) => {
+    const gh = github({})
+    await expect(setWorkflowState(gh.octokit, ref, workflow, "disable", false)).rejects.toMatchObject({ code: "INVALID_INPUT" })
     expect(gh.requests).toEqual([])
   })
 })

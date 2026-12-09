@@ -1,4 +1,5 @@
 import path from "node:path"
+import { gitEnvironment } from "./child-environment.js"
 import { GitHubCellError, isCellPlaceholder, withCellForward } from "./github-cell.js"
 
 export const SHITRAT_GIT_AUTHOR = {
@@ -40,7 +41,6 @@ interface GitRunOptions {
   readonly cwd: string
   readonly env?: Record<string, string>
   readonly sensitiveValues?: readonly string[]
-  readonly cell?: boolean
 }
 
 const redact = (text: string, sensitiveValues: readonly string[]): string =>
@@ -53,15 +53,7 @@ const runGitResult = async (
   args: readonly string[],
   options: GitRunOptions,
 ): Promise<GitResult> => {
-  const env = { ...process.env, ...options.env }
-  if (options.cell) {
-    for (const key of ["SC_IDENTITY_JSON", "SC_PASS_FILE", "SHITRAT_GITHUB_PRIVATE_KEY", "SHITRAT_PUSH_TOKEN", "SHITRAT_GITHUB_TOKEN", "SC_FORWARD_NONCE"]) delete env[key]
-    // Custom headers are not covered by Git's credential redaction. Disable
-    // inherited tracing, including file-based trace destinations and trace2.
-    for (const key of Object.keys(env)) {
-      if (key.startsWith("GIT_TRACE") || key === "GIT_CURL_VERBOSE" || key === "GIT_REDACT_COOKIES") delete env[key]
-    }
-  }
+  const env = gitEnvironment(options.env)
   const proc = Bun.spawn(["git", ...args], {
     cwd: options.cwd,
     env,
@@ -170,7 +162,7 @@ const runAuthenticatedGit = async (
       host: "github.com",
       run: async (origin, nonce) => {
         const invocation = buildCellGitInvocation({ args, placeholder: installationToken, origin, nonce })
-        const result = await runGitResult(invocation.args, { cwd, env: invocation.env, cell: true, sensitiveValues: [nonce] })
+        const result = await runGitResult(invocation.args, { cwd, env: invocation.env, sensitiveValues: [nonce] })
         if (result.exitCode !== 0) throw new GitHubCellError("refused")
         return result
       },
@@ -340,19 +332,24 @@ export interface PushPlan {
 }
 
 const optionalCommitSha = async (ref: string, cwd: string): Promise<string | undefined> => {
-  const result = await runGitResult(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
-    cwd,
-  })
-  return result.exitCode === 0 ? result.stdout.trim() : undefined
+  const result = await runGitResult(
+    ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", "--", ref],
+    { cwd },
+  )
+  if (result.exitCode !== 0) return undefined
+  for (const line of result.stdout.split("\n")) {
+    const [name, sha, type, symref] = line.split("\0")
+    if (name === ref && type === "commit" && symref === "") return sha
+  }
+  return undefined
 }
 
 const outgoingShas = async (
   repository: PushRepository,
-  remoteSha: string | undefined,
+  publishedTips: readonly string[],
 ): Promise<readonly string[]> => {
-  const args = remoteSha
-    ? ["rev-list", "--reverse", `${remoteSha}..${repository.localSha}`]
-    : ["rev-list", "--reverse", repository.localSha, "--not", "--remotes=origin"]
+  const args = ["rev-list", "--reverse", repository.localSha]
+  if (publishedTips.length > 0) args.push("--not", ...publishedTips)
   const output = await runGit(args, { cwd: repository.gitRoot })
   return output.length === 0 ? [] : output.split("\n").filter(Boolean)
 }
@@ -369,6 +366,7 @@ const authorFix = (repo: string): string =>
 export const resolvePushPlan = async (
   repository: PushRepository,
   allowAnyAuthor: boolean,
+  defaultBranch?: string,
 ): Promise<PushPlan> => {
   const remoteRef = `refs/remotes/origin/${repository.branch}`
   const remoteSha = await optionalCommitSha(remoteRef, repository.gitRoot)
@@ -387,7 +385,11 @@ export const resolvePushPlan = async (
     }
   }
 
-  const shas = await outgoingShas(repository, remoteSha)
+  const defaultSha = defaultBranch && defaultBranch !== repository.branch
+    ? await optionalCommitSha(`refs/remotes/origin/${defaultBranch}`, repository.gitRoot)
+    : undefined
+  const publishedTips = [remoteSha, defaultSha].filter((sha) => sha !== undefined)
+  const shas = await outgoingShas(repository, publishedTips)
   const commits = await Promise.all(shas.map((sha) => readCommitAuthor(sha, repository.gitRoot)))
   if (!allowAnyAuthor) {
     const violations = commits.filter(

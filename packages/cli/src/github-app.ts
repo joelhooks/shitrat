@@ -33,6 +33,10 @@ export const parseRepo = (value: string): RepoRef => {
   if (!match?.[1] || !match?.[2]) {
     throw new GitHubAppError(`Invalid repo '${value}'. Use owner/repo.`)
   }
+  // GitHub never names an owner or repo "." or ".."; URL normalisation would turn either into another path.
+  if (/^\.+$/.test(match[1]) || /^\.+$/.test(match[2])) {
+    throw new GitHubAppError(`Invalid repo '${value}': an owner or repo made only of dots is never a GitHub name.`)
+  }
   return { owner: match[1], repo: match[2], fullName: `${match[1]}/${match[2]}` }
 }
 

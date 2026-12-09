@@ -26,8 +26,11 @@ import {
   commentCmd,
   replyCmd,
   convertToDraftCmd,
+  createIssueCmd,
   createPrCmd,
+  editIssueCmd,
   editPrCmd,
+  pinIssueCmd,
   enqueuePrCmd,
   installationsCmd,
   labelCmd,
@@ -37,6 +40,9 @@ import {
   pushCmd,
   readyPrCmd,
   rerunCmd,
+  dispatchCmd,
+  getCmd,
+  workflowStateCmd,
   reviewCmd,
   runLogCmd,
   setStatusCmd,
@@ -44,12 +50,14 @@ import {
   tagCmd,
   releaseCmd,
 } from "./commands/github.js"
-import { runnerGroupCmd, runnerGroupsCmd, runnerRemoveCmd, runnersCmd, runnerTokenCmd, runnerTokenInvoked } from "./commands/runners.js"
+import { runnerCmd, runnerGroupCmd, runnerGroupsCmd, runnerRemoveCmd, runnersCmd, runnerTokenCmd, runnerTokenInvoked } from "./commands/runners.js"
 import { runnerJobsCmd } from "./commands/runner-jobs.js"
 import { deleteBranchCmd } from "./commands/delete-branch.js"
+import { cancelRunCmd } from "./commands/cancel-run.js"
 import { cancelRunsCmd } from "./commands/cancel-runs.js"
 import { inboxCmd } from "./commands/inbox.js"
 import { xCmd } from "./commands/x.js"
+import { variablesCmd } from "./commands/variables.js"
 import { errorMessage, failure, json, success } from "./response.js"
 import { withCellCommand } from "./github-cell.js"
 
@@ -70,6 +78,9 @@ const root = Command.make("shitrat", {}, () =>
               comment: "shitrat comment <owner/repo> <issue-or-pr-number> --body-file <path>",
               reply: "shitrat reply <owner/repo> <pull-number> <comment-id> --body-file <path>",
               edit_pr: "shitrat edit-pr <owner/repo> <pull-number> [--title <title>] [--body-file <path>] [--base <branch>] [--state open|closed]",
+              create_issue: "shitrat create-issue <owner/repo> --title <title> [--body-file <path>] [--dry-run]",
+              edit_issue: "shitrat edit-issue <owner/repo> <number> [--title <title>] [--body-file <path>] [--state open|closed] [--dry-run]",
+              pin_issue: "shitrat pin-issue <owner/repo> <number> [--unpin] [--dry-run]",
               review:
                 "shitrat review <owner/repo> <pull-number> --event APPROVE|REQUEST_CHANGES|COMMENT --body-file <path>",
               merge:
@@ -96,7 +107,11 @@ const root = Command.make("shitrat", {}, () =>
               pr_status: "shitrat pr-status <owner/repo> <pull-number>",
               run_log: "shitrat run-log <owner/repo> <job-id> [--tail <lines>]",
               rerun: "shitrat rerun <owner/repo> <run-id> [--failed] [--dry-run]",
+              dispatch: "shitrat dispatch <owner/repo> <workflow-file> --ref <branch-or-tag> [--input key=value]... [--dry-run|--yes]",
+              get: "shitrat get <owner/repo> /repos/<owner>/<repo>/<path>[?query]",
+              "workflow-state": "shitrat workflow-state <owner/repo> <workflow-file> enable|disable [--dry-run|--yes]",
               cancel_runs: "shitrat cancel-runs <owner/repo> --workflow <file> --created-before <iso> [--status pending|queued|waiting...] [--max <n>] [--log <path>] [--dry-run|--yes]",
+              cancel_run: "shitrat cancel-run <owner/repo> --run <id> --workflow <file> --allow-job <name> [--allow-job <name>...] [--log <path>] [--dry-run|--yes]",
               runner_token: "shitrat runner-token --org <org> (token-only stdout; expiry on stderr)",
               runner_group: "shitrat runner-group --org <org> --name <name> --repo <owner/repo> [--dry-run]",
               runner_groups: "shitrat runner-groups --org <org> [--name <name>]",
@@ -321,14 +336,23 @@ const root = Command.make("shitrat", {}, () =>
     prStatusCmd,
     runLogCmd,
     rerunCmd,
+    dispatchCmd,
+    getCmd,
+    workflowStateCmd,
+    cancelRunCmd,
     cancelRunsCmd,
     runnerTokenCmd,
+    runnerCmd,
     runnerGroupCmd,
     runnerGroupsCmd,
+    variablesCmd,
     runnersCmd,
     runnerRemoveCmd,
     runnerJobsCmd,
     editPrCmd,
+    createIssueCmd,
+    editIssueCmd,
+    pinIssueCmd,
     commitFileCmd,
     commitFilesCmd,
     inboxCmd,
@@ -676,6 +700,14 @@ const restoreOutput = () => {
   console.info = rawConsoleInfo
 }
 
+// The JSON envelope consumes generic diagnostics, but bounded route events are
+// operational evidence. Preserve runner-token's separate token/expiry contract.
+const writeRouteEvents = () => {
+  for (const line of capturedStderr.join("").split("\n")) {
+    if (/^\{"event":"github-route","path":"(?:cell|direct)","reason":"[a-z-]{1,80}"\}$/.test(line)) rawStderrWrite(`${line}\n`)
+  }
+}
+
 const writeStdout = (text: string) => {
   rawStdoutWrite(text.endsWith("\n") ? text : `${text}\n`)
 }
@@ -696,6 +728,7 @@ withCellCommand(() => Effect.runPromise(run))
       }
       return
     }
+    writeRouteEvents()
     const stdout = capturedStdout.join("")
     const stderr = capturedStderr.join("")
     if (isJsonEnvelope(stdout)) {
@@ -725,6 +758,7 @@ withCellCommand(() => Effect.runPromise(run))
       process.exitCode = 1
       return
     }
+    writeRouteEvents()
     const stderr = stripAnsi(capturedStderr.join("")).trim()
     writeStdout(
       json(
