@@ -477,7 +477,9 @@ export const cellFetch: typeof fetch = Object.assign(async (input: string | URL 
       const bytes = Buffer.from(body)
       // JSON never holds a raw NUL byte; one here means the cell's echo redactor
       // masked part of the body. Refuse rather than hand Octokit damaged data.
-      if (/json/iu.test(response.headers.get("content-type") ?? "") && bytes.includes(0)) {
+      // An unlabeled body is treated as JSON: only a declared non-JSON type may carry NUL.
+      const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase()
+      if ((mediaType === "" || mediaType === "application/json" || mediaType.endsWith("+json")) && bytes.includes(0)) {
         throw new GitHubCellError("damaged", "cell redaction damaged this body; retry with SHITRAT_GITHUB_VIA=direct")
       }
       const safeBody = bytes.includes(nonce) ? Buffer.from(bytes.toString("latin1").replaceAll(nonce, "[REDACTED]"), "latin1") : body

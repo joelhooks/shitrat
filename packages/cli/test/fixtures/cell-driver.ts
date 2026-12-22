@@ -77,7 +77,7 @@ try {
         }
       }
       process.stdout.write(JSON.stringify({ errors }))
-    } else if (process.argv[2] === "nul-body-json" || process.argv[2] === "nul-body-text") {
+    } else if (process.argv[2]?.startsWith("nul-body-")) {
       try {
         const response = await cellFetch("https://api.github.com/repos/example/project/contents/notes.svx", {
           headers: { authorization: "Bearer {{secret:shitrat-github/example}}" },
