@@ -46,6 +46,7 @@ try {
                 const result = await runCellGit({ args: JSON.parse(process.env.CELL_TEST_GIT_ARGS!), cwd: process.env.CELL_TEST_GIT_CWD!, placeholder: "{{secret:shitrat-github/example}}" })
                 return new Response(result.stdout)
               }
+              if (mode === "fallback-damaged") return await cellFetch("https://api.github.com/repos/example/project/contents/notes.svx", { headers: { authorization: "Bearer {{secret:shitrat-github/example}}" } })
               if (mode === "fallback-configuration" || mode === "fallback-after-request") throw new GitHubCellError("configuration")
               const response = await request()
               if (mode === "fallback-client-after-request") throw new GitHubCellError("client")
