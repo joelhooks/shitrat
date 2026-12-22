@@ -44,6 +44,11 @@ if (args.includes("forward")) {
         response.end(JSON.stringify({ what: "forward nonce refused", why: "This listener requires a matching per-run nonce.", next: "Send the x-sc-forward-token header with this run's SC_FORWARD_NONCE." }))
         return
       }
+      if (process.env.CELL_TEST_NUL_BODY) {
+        response.writeHead(200, { "content-type": process.env.CELL_TEST_NUL_BODY === "json" ? "application/json; charset=utf-8" : "application/octet-stream" })
+        response.end(Buffer.from('{"type":"file","content":"ab\u0000\u0000cd"}', "latin1"))
+        return
+      }
       if (process.env.CELL_TEST_ECHO_NONCE === "1") {
         response.writeHead(400, { "content-type": "application/json", "x-sc-forward-token": nonce, "x-echo": nonce })
         response.end(JSON.stringify({ headers: { "x-sc-forward-token": nonce } }))

@@ -589,6 +589,44 @@ const findDuplicateRepoPath = (files: readonly PreparedCommitFile[]): string | u
   return undefined
 }
 
+type RepoEntryType = "file" | "dir" | "symlink" | "submodule"
+
+export type RepoEntry = { readonly type: RepoEntryType; readonly sha: string }
+
+const repoEntryType = (entry: { readonly type?: string; readonly mode?: string }): RepoEntryType =>
+  entry.type === "tree"
+    ? "dir"
+    : entry.type === "commit"
+      ? "submodule"
+      : entry.mode === "120000"
+        ? "symlink"
+        : "file"
+
+// Reads type and blob sha from the parent tree, never from a contents body:
+// tree entries carry no file content, so cell redaction cannot damage them.
+export const readRepoEntry = async (
+  octokit: GitHubOctokit,
+  repoRef: ReturnType<typeof parseRepo>,
+  ref: string,
+  repoPath: string,
+): Promise<RepoEntry | undefined> => {
+  const slash = repoPath.lastIndexOf("/")
+  const parent = slash === -1 ? "" : repoPath.slice(0, slash)
+  const name = repoPath.slice(slash + 1)
+  try {
+    const tree = await octokit.rest.git.getTree({
+      owner: repoRef.owner,
+      repo: repoRef.repo,
+      tree_sha: parent === "" ? ref : `${ref}:${parent}`,
+    })
+    const entry = tree.data.tree.find((item) => item.path === name)
+    return entry?.sha ? { type: repoEntryType(entry), sha: entry.sha } : undefined
+  } catch (error) {
+    if (isNotFoundError(error) || isEmptyRepositoryError(error)) return undefined
+    throw error
+  }
+}
+
 const preflightRepoPath = async (
   octokit: GitHubOctokit,
   repoRef: ReturnType<typeof parseRepo>,
@@ -599,34 +637,21 @@ const preflightRepoPath = async (
   for (let index = 0; index < parts.length; index += 1) {
     const candidate = parts.slice(0, index + 1).join("/")
     const isLeaf = index === parts.length - 1
-    try {
-      const existing = await octokit.rest.repos.getContent({
-        owner: repoRef.owner,
-        repo: repoRef.repo,
-        path: candidate,
-        ref,
-      })
+    const entry = await readRepoEntry(octokit, repoRef, ref, candidate)
+    if (!entry) return
 
-      if (!isLeaf) {
-        if (!Array.isArray(existing.data)) {
-          throw new Error(
-            `Repository parent path '${candidate}' exists but is not a directory.`,
-          )
-        }
-        continue
+    if (!isLeaf) {
+      if (entry.type !== "dir") {
+        throw new Error(`Repository parent path '${candidate}' exists but is not a directory.`)
       }
+      continue
+    }
 
-      if (Array.isArray(existing.data)) {
-        throw new Error(`Repository path '${repoPath}' exists as a directory.`)
-      }
-      if (existing.data.type !== "file") {
-        throw new Error(
-          `Repository path '${repoPath}' exists but is ${existing.data.type}, not a file.`,
-        )
-      }
-    } catch (error) {
-      if (isNotFoundError(error)) return
-      throw error
+    if (entry.type === "dir") {
+      throw new Error(`Repository path '${repoPath}' exists as a directory.`)
+    }
+    if (entry.type !== "file") {
+      throw new Error(`Repository path '${repoPath}' exists but is ${entry.type}, not a file.`)
     }
   }
 }
@@ -2114,23 +2139,12 @@ export const commitFileCmd = Command.make(
 
       const existingSha = yield* Effect.tryPromise({
         try: async () => {
-          try {
-            const existing = await octokit.rest.repos.getContent({
-              owner: repoRef.owner,
-              repo: repoRef.repo,
-              path: prepared.repoPath,
-              ref: targetBranch,
-            })
-
-            if (Array.isArray(existing.data) || existing.data.type !== "file") {
-              throw new Error(`Repository path '${prepared.repoPath}' exists but is not a file.`)
-            }
-
-            return existing.data.sha
-          } catch (error) {
-            if (isNotFoundError(error) || isEmptyRepositoryError(error)) return undefined
-            throw error
+          const existing = await readRepoEntry(octokit, repoRef, branchHead.headSha ?? targetBranch, prepared.repoPath)
+          if (!existing) return undefined
+          if (existing.type !== "file") {
+            throw new Error(`Repository path '${prepared.repoPath}' exists but is not a file.`)
           }
+          return existing.sha
         },
         catch: (error) => (error instanceof Error ? error : new Error(String(error))),
       })

@@ -226,6 +226,7 @@ const scenario = async (input: {
         ...(process.env.SHITRAT_TEST_SC_BIN ? { CELL_TEST_REAL_SC_BIN: process.env.SHITRAT_TEST_SC_BIN } : {}),
         ...(input.mode === "nonce-refusal" ? { CELL_TEST_NONCE_REFUSAL: "1" } : {}),
         ...(input.mode === "nonce-echo" ? { CELL_TEST_ECHO_NONCE: "1" } : {}),
+        ...(input.mode === "nul-body-json" ? { CELL_TEST_NUL_BODY: "json" } : input.mode === "nul-body-text" ? { CELL_TEST_NUL_BODY: "text" } : {}),
         ...(input.forwardFailure ? { CELL_TEST_FORWARD_FAIL: "1" } : {}),
         ...(input.describeHang ? { CELL_TEST_DESCRIBE_HANG: "1" } : {}),
         ...(input.failureEnvelope ? { CELL_TEST_CLI_ENVELOPE_DEFECT: "1" } : {}),
@@ -853,6 +854,17 @@ describe("GitHub cell route", () => {
     expect(result.nonces).toHaveLength(1)
     expect(result.seen).toEqual([])
     expect(result.direct).toBe("")
+  })
+  test("a JSON body holding NUL bytes is refused as cell-damaged, never parsed", async () => {
+    const result = await scenario({ via: "cell", mode: "nul-body-json" })
+    expect(JSON.parse(result.stdout)).toEqual({
+      error: { reason: "damaged", message: "Cell route failed (damaged). cell redaction damaged this body; retry with SHITRAT_GITHUB_VIA=direct" },
+    })
+    expect(result.direct).toBe("")
+  })
+  test("a non-JSON body keeps its NUL bytes", async () => {
+    const result = await scenario({ via: "cell", mode: "nul-body-text" })
+    expect(JSON.parse(result.stdout)).toEqual({ status: 200, nuls: 2 })
   })
   test("echoed nonce headers and response bodies are redacted before callers see them", async () => {
     const result = await scenario({ via: "cell", mode: "nonce-echo" })

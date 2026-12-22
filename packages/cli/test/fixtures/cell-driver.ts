@@ -77,6 +77,17 @@ try {
         }
       }
       process.stdout.write(JSON.stringify({ errors }))
+    } else if (process.argv[2] === "nul-body-json" || process.argv[2] === "nul-body-text") {
+      try {
+        const response = await cellFetch("https://api.github.com/repos/example/project/contents/notes.svx", {
+          headers: { authorization: "Bearer {{secret:shitrat-github/example}}" },
+        })
+        const bytes = Buffer.from(await response.arrayBuffer())
+        process.stdout.write(JSON.stringify({ status: response.status, nuls: bytes.filter((byte) => byte === 0).length }))
+      } catch (error) {
+        if (!(error instanceof GitHubCellError)) throw error
+        process.stdout.write(JSON.stringify({ error: { reason: error.reason, message: error.message } }))
+      }
     } else if (process.argv[2] === "nonce-refusal" || process.argv[2] === "nonce-echo") {
       const request = () => cellFetch("https://api.github.com/repos/example/project", {
         headers: { authorization: "Bearer {{secret:shitrat-github/example}}", "x-sc-forward-token": "caller-must-not-control-the-nonce" },
