@@ -226,6 +226,7 @@ const scenario = async (input: {
         ...(process.env.SHITRAT_TEST_SC_BIN ? { CELL_TEST_REAL_SC_BIN: process.env.SHITRAT_TEST_SC_BIN } : {}),
         ...(input.mode === "nonce-refusal" ? { CELL_TEST_NONCE_REFUSAL: "1" } : {}),
         ...(input.mode === "nonce-echo" ? { CELL_TEST_ECHO_NONCE: "1" } : {}),
+        ...(input.mode?.startsWith("nul-body-") ? { CELL_TEST_NUL_BODY: input.mode.slice("nul-body-".length) } : input.mode === "fallback-damaged" ? { CELL_TEST_NUL_BODY: "json" } : {}),
         ...(input.forwardFailure ? { CELL_TEST_FORWARD_FAIL: "1" } : {}),
         ...(input.describeHang ? { CELL_TEST_DESCRIBE_HANG: "1" } : {}),
         ...(input.failureEnvelope ? { CELL_TEST_CLI_ENVELOPE_DEFECT: "1" } : {}),
@@ -592,6 +593,12 @@ describe("GitHub cell route", () => {
       { event: "github-route", path: "cell", reason: "unsupported-app-operation" },
     ])
   })
+  for (const fallback of [undefined, "direct"] as const) test(`a cell-damaged body through route selection never runs direct (fallback=${fallback ?? "auto"})`, async () => {
+    const result = await scenario({ mode: "fallback-damaged", ...(fallback ? { fallback } : {}) })
+    expect(result.exit).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ directCalls: 0, error: { reason: "damaged" } })
+    expect(result.direct).toBe("")
+  })
   test("auto typed client error after a forwarded request cannot fall back", async () => {
     const result = await scenario({ mode: "fallback-client-after-request" })
     expect(result.exit).toBe(0)
@@ -853,6 +860,25 @@ describe("GitHub cell route", () => {
     expect(result.nonces).toHaveLength(1)
     expect(result.seen).toEqual([])
     expect(result.direct).toBe("")
+  })
+  for (const { label, via, mode, fallback } of [
+    { label: "a JSON body", via: "cell", mode: "nul-body-json", fallback: undefined },
+    { label: "an unlabeled body", via: "cell", mode: "nul-body-none", fallback: undefined },
+    { label: "a body with a repeated JSON Content-Type", via: "cell", mode: "nul-body-repeated", fallback: undefined },
+    { label: "a body with mixed Content-Type values", via: "cell", mode: "nul-body-mixed", fallback: undefined },
+    { label: "a body with a malformed Content-Type", via: "cell", mode: "nul-body-malformed", fallback: undefined },
+    { label: "a JSON body with setup fallback enabled", via: "cell", mode: "nul-body-json", fallback: "direct" },
+    { label: "a JSON body in auto mode", via: "auto", mode: "nul-body-json", fallback: undefined },
+  ] as const) test(`${label} holding NUL bytes is refused as cell-damaged and never retried direct`, async () => {
+    const result = await scenario({ via, mode, ...(fallback ? { fallback } : {}) })
+    expect(JSON.parse(result.stdout)).toEqual({
+      error: { reason: "damaged", message: "Cell route failed (damaged). cell redaction damaged this body; retry with SHITRAT_GITHUB_VIA=direct" },
+    })
+    expect(result.direct).toBe("")
+  })
+  for (const mode of ["nul-body-text", "nul-body-param"] as const) test(`a declared non-JSON body keeps its NUL bytes (${mode})`, async () => {
+    const result = await scenario({ via: "cell", mode })
+    expect(JSON.parse(result.stdout)).toEqual({ status: 200, nuls: 2 })
   })
   test("echoed nonce headers and response bodies are redacted before callers see them", async () => {
     const result = await scenario({ via: "cell", mode: "nonce-echo" })

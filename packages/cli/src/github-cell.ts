@@ -9,7 +9,7 @@ import { leaseEnvironment } from "./child-environment.js"
 
 export class GitHubCellError extends Error {
   readonly code = "GITHUB_CELL_ERROR"
-  constructor(readonly reason: "configuration" | "client" | "refused" | "unsupported", detail?: string) {
+  constructor(readonly reason: "configuration" | "client" | "refused" | "unsupported" | "damaged", detail?: string) {
     super(detail ? `Cell route failed (${reason}). ${detail}` : `Cell route failed (${reason}). Check SC_URL, SC_AUDIENCE, the sc executable, caller identity/pass and SHITRAT_CELL_CALLER_DOCUMENT_FILE. ${process.env.SHITRAT_GITHUB_VIA === undefined || process.env.SHITRAT_GITHUB_VIA === "auto" ? "Auto mode falls back to direct on setup failures only." : "No automatic direct-key fallback; SHITRAT_GITHUB_CELL_FALLBACK=direct explicitly permits setup fallback."}`)
   }
 }
@@ -475,6 +475,16 @@ export const cellFetch: typeof fetch = Object.assign(async (input: string | URL 
       // Do not expose an echoed transport token to Octokit's responses/errors.
       // latin1 preserves arbitrary bytes while replacing the ASCII nonce.
       const bytes = Buffer.from(body)
+      // JSON never holds a raw NUL byte; one here means the cell's echo redactor
+      // masked part of the body. Refuse rather than hand Octokit damaged data.
+      // Only a body whose every declared media type is a well-formed non-JSON type
+      // may carry NUL. Unlabeled, malformed, JSON, and repeated or mixed values are
+      // refused; a comma inside a quoted parameter also refuses, which fails closed.
+      const mediaTypes = (response.headers.get("content-type") ?? "").split(",").map((value) => value.split(";")[0]!.trim().toLowerCase())
+      const declaredNonJson = mediaTypes.every((type) => /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u.test(type) && type !== "application/json" && !type.endsWith("+json"))
+      if (!declaredNonJson && bytes.includes(0)) {
+        throw new GitHubCellError("damaged", "cell redaction damaged this body; retry with SHITRAT_GITHUB_VIA=direct")
+      }
       const safeBody = bytes.includes(nonce) ? Buffer.from(bytes.toString("latin1").replaceAll(nonce, "[REDACTED]"), "latin1") : body
       const buffered = new Response(response.status === 204 || response.status === 205 || response.status === 304 ? null : safeBody, {
         status: response.status,

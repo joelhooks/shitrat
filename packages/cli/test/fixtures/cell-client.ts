@@ -44,6 +44,14 @@ if (args.includes("forward")) {
         response.end(JSON.stringify({ what: "forward nonce refused", why: "This listener requires a matching per-run nonce.", next: "Send the x-sc-forward-token header with this run's SC_FORWARD_NONCE." }))
         return
       }
+      if (process.env.CELL_TEST_NUL_BODY) {
+        const nulTypes: Record<string, string | string[]> = { json: "application/json; charset=utf-8", text: "application/octet-stream", param: "application/octet-stream; profile=json", repeated: ["application/json", "application/json"], mixed: ["application/octet-stream", "application/json"], malformed: "garbage" }
+        const nulType = nulTypes[process.env.CELL_TEST_NUL_BODY]
+        if (nulType) response.setHeader("content-type", nulType)
+        response.writeHead(200)
+        response.end(Buffer.from('{"type":"file","content":"ab\u0000\u0000cd"}', "latin1"))
+        return
+      }
       if (process.env.CELL_TEST_ECHO_NONCE === "1") {
         response.writeHead(400, { "content-type": "application/json", "x-sc-forward-token": nonce, "x-echo": nonce })
         response.end(JSON.stringify({ headers: { "x-sc-forward-token": nonce } }))
