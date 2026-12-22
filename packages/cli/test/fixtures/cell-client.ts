@@ -45,9 +45,10 @@ if (args.includes("forward")) {
         return
       }
       if (process.env.CELL_TEST_NUL_BODY) {
-        const nulTypes: Record<string, string> = { json: "application/json; charset=utf-8", text: "application/octet-stream", param: "application/octet-stream; profile=json" }
+        const nulTypes: Record<string, string | string[]> = { json: "application/json; charset=utf-8", text: "application/octet-stream", param: "application/octet-stream; profile=json", repeated: ["application/json", "application/json"], mixed: ["application/octet-stream", "application/json"] }
         const nulType = nulTypes[process.env.CELL_TEST_NUL_BODY]
-        response.writeHead(200, nulType ? { "content-type": nulType } : {})
+        if (nulType) response.setHeader("content-type", nulType)
+        response.writeHead(200)
         response.end(Buffer.from('{"type":"file","content":"ab\u0000\u0000cd"}', "latin1"))
         return
       }

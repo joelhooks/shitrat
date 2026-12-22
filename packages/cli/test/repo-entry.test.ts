@@ -5,7 +5,7 @@ type TreeItem = { readonly path: string; readonly type: string; readonly mode: s
 
 const repoRef = { owner: "example", repo: "project", fullName: "example/project" }
 
-const fakeOctokit = (trees: Record<string, ReadonlyArray<TreeItem>>, calls: Array<string>) =>
+const fakeOctokit = (trees: Record<string, ReadonlyArray<TreeItem>>, calls: Array<string>, truncated = false) =>
   ({
     rest: {
       git: {
@@ -13,7 +13,7 @@ const fakeOctokit = (trees: Record<string, ReadonlyArray<TreeItem>>, calls: Arra
           calls.push(tree_sha)
           const tree = trees[tree_sha]
           if (!tree) throw Object.assign(new Error("Not Found"), { status: 404 })
-          return { data: { sha: "tree", truncated: false, tree } }
+          return { data: { sha: "tree", truncated, tree } }
         },
       },
       repos: {
@@ -47,6 +47,12 @@ describe("readRepoEntry", () => {
     const octokit = fakeOctokit({ main: [{ path: "README.md", type: "blob", mode: "100644", sha: "blob-readme" }] }, calls)
     expect(await readRepoEntry(octokit, repoRef as never, "main", "README.md")).toEqual({ type: "file", sha: "blob-readme" })
     expect(calls).toEqual(["main"])
+  })
+
+  test("a truncated tree proves presence but never absence", async () => {
+    const octokit = fakeOctokit({ "abc123:.brain/notes": notes }, [], true)
+    expect(await readRepoEntry(octokit, repoRef as never, "abc123", ".brain/notes/plan.svx")).toEqual({ type: "file", sha: "blob-plan" })
+    await expect(readRepoEntry(octokit, repoRef as never, "abc123", ".brain/notes/new.svx")).rejects.toThrow("cannot be proven absent")
   })
 
   test("a name missing from its tree, or a missing parent, is absent", async () => {

@@ -855,12 +855,15 @@ describe("GitHub cell route", () => {
     expect(result.seen).toEqual([])
     expect(result.direct).toBe("")
   })
-  for (const { label, mode, fallback } of [
-    { label: "a JSON body", mode: "nul-body-json", fallback: undefined },
-    { label: "an unlabeled body", mode: "nul-body-none", fallback: undefined },
-    { label: "a JSON body with setup fallback enabled", mode: "nul-body-json", fallback: "direct" },
+  for (const { label, via, mode, fallback } of [
+    { label: "a JSON body", via: "cell", mode: "nul-body-json", fallback: undefined },
+    { label: "an unlabeled body", via: "cell", mode: "nul-body-none", fallback: undefined },
+    { label: "a body with a repeated JSON Content-Type", via: "cell", mode: "nul-body-repeated", fallback: undefined },
+    { label: "a body with mixed Content-Type values", via: "cell", mode: "nul-body-mixed", fallback: undefined },
+    { label: "a JSON body with setup fallback enabled", via: "cell", mode: "nul-body-json", fallback: "direct" },
+    { label: "a JSON body in auto mode", via: "auto", mode: "nul-body-json", fallback: undefined },
   ] as const) test(`${label} holding NUL bytes is refused as cell-damaged and never retried direct`, async () => {
-    const result = await scenario({ via: "cell", mode, ...(fallback ? { fallback } : {}) })
+    const result = await scenario({ via, mode, ...(fallback ? { fallback } : {}) })
     expect(JSON.parse(result.stdout)).toEqual({
       error: { reason: "damaged", message: "Cell route failed (damaged). cell redaction damaged this body; retry with SHITRAT_GITHUB_VIA=direct" },
     })

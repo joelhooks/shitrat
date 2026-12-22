@@ -620,6 +620,9 @@ export const readRepoEntry = async (
       tree_sha: parent === "" ? ref : `${ref}:${parent}`,
     })
     const entry = tree.data.tree.find((item) => item.path === name)
+    if (!entry && tree.data.truncated) {
+      throw new Error(`The tree for '${parent || "/"}' at ${ref} came back truncated, so '${repoPath}' cannot be proven absent. Retry, or commit through a local checkout with push.`)
+    }
     return entry?.sha ? { type: repoEntryType(entry), sha: entry.sha } : undefined
   } catch (error) {
     if (isNotFoundError(error) || isEmptyRepositoryError(error)) return undefined
